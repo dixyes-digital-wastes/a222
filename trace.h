@@ -1,0 +1,20 @@
+
+#pragma once
+
+#include <TraceLoggingProvider.h>
+#include <evntrace.h>
+
+TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
+
+#define TraceLoggingNetAdapter(adapter) \
+    TraceLoggingPointer((adapter), "NetAdapter")
+
+#define TraceLoggingFunctionName() TraceLoggingWideString(__FUNCTIONW__, "Function")
+
+#define TraceEntry(...) \
+    TraceLoggingWrite( \
+        A222TraceProvider, \
+        "FunctionEntry", \
+        TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
+        TraceLoggingFunctionName(), \
+        __VA_ARGS__)
