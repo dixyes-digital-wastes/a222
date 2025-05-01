@@ -1,0 +1,116 @@
+
+#ifndef _ADAPTER_H
+#define _ADAPTER_H
+
+typedef struct _A222_ADAPTER
+{
+    
+    // WDF handles associated with this context
+    NETADAPTER NetAdapter;
+    WDFDEVICE WdfDevice;
+    WDFDMAENABLER DmaEnabler;
+
+    //// Handle to default Tx and Rx Queues
+    //NETPACKETQUEUE TxQueue;
+    //NETPACKETQUEUE RxQueues[];
+
+    //// Pointer to interrupt object
+    ////A222_INTERRUPT* Interrupt;
+
+    //// configuration
+    //NET_ADAPTER_LINK_LAYER_ADDRESS PermanentAddress;
+    //NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
+    //BOOLEAN OverrideAddress;
+
+    //ULONG NumTcb;             // Total number of TCBs
+
+    //// spin locks
+    //WDFSPINLOCK Lock;
+
+    //// Packet Filter and look ahead size.
+    //NET_PACKET_FILTER_FLAGS PacketFilter;
+    //USHORT LinkSpeed;
+    //NET_IF_MEDIA_DUPLEX_STATE DuplexMode;
+
+    //// multicast list
+    //UINT MCAddressCount;
+    //NET_ADAPTER_LINK_LAYER_ADDRESS MCList[RT_MAX_MCAST_LIST];
+
+    //// Packet counts
+    //ULONG64 InUcastOctets;
+    //ULONG64 InMulticastOctets;
+    //ULONG64 InBroadcastOctets;
+    //ULONG64 OutUCastPkts;
+    //ULONG64 OutMulticastPkts;
+    //ULONG64 OutBroadcastPkts;
+    //ULONG64 OutUCastOctets;
+    //ULONG64 OutMulticastOctets;
+    //ULONG64 OutBroadcastOctets;
+
+    //ULONG64 TotalTxErr;
+    //ULONG   TotalRxErr;
+
+    //ULONG64 HwTotalRxMatchPhy;
+    //ULONG64 HwTotalRxBroadcast;
+    //ULONG64 HwTotalRxMulticast;
+
+    //// Count of transmit errors
+    //ULONG TxAbortExcessCollisions;
+    //ULONG TxDmaUnderrun;
+    //ULONG TxOneRetry;
+    //ULONG TxMoreThanOneRetry;
+
+    //// Count of receive errors
+    //ULONG RcvResourceErrors;
+
+    //RT_MAC* volatile CSRAddress;
+
+    //// user "*SpeedDuplex"  setting
+    //RT_SPEED_DUPLEX_MODE SpeedDuplex;
+
+    //WDFCOMMONBUFFER HwTallyMemAlloc;
+    //PHYSICAL_ADDRESS TallyPhy;
+    //RT_TALLY* GTally;
+
+    //RT_CHIP_TYPE ChipType;
+
+    //bool LinkAutoNeg;
+
+    //USHORT ReceiveBuffers;
+    //USHORT TransmitBuffers;
+
+    //BOOLEAN IpHwChkSum;
+    //BOOLEAN TcpHwChkSum;
+    //BOOLEAN UdpHwChkSum;
+
+    //ULONG ChksumErrRxIpv4Cnt;
+    //ULONG ChksumErrRxTcpIpv6Cnt;
+    //ULONG ChksumErrRxTcpIpv4Cnt;
+    //ULONG ChksumErrRxUdpIpv6Cnt;
+    //ULONG ChksumErrRxUdpIpv4Cnt;
+
+    //// Tracks *WakeOnLan Keyword
+    //bool WakeOnMagicPacketEnabled;
+
+    //// Hardware capability, managed by INF keyword
+    //RT_IM_MODE InterruptModerationMode;
+    //// Moderation Degree, managed by INF keyword
+    //RT_IM_LEVEL InterruptModerationLevel;
+    //// Runtime disablement, controlled by OID
+    //bool InterruptModerationDisabled;
+
+    //// basic detection of concurrent EEPROM use
+    //bool EEPROMSupported;
+    //bool EEPROMInUse;
+
+    //// ReceiveScaling
+    //UINT32 RssIndirectionTable[RT_INDIRECTION_TABLE_SIZE];
+
+    //RT_FLOW_CONTROL FlowControl;
+
+    //RT_LSO_OFFLOAD LSOv4;
+    //RT_LSO_OFFLOAD LSOv6;
+    //bool RssEnabled;
+} A222_ADAPTER;
+
+#endif // _ADAPTER_H

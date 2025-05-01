@@ -18,3 +18,11 @@ TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
         TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
         TraceLoggingFunctionName(), \
         __VA_ARGS__)
+
+#define TraceDebug(...) \
+    TraceLoggingWrite( \
+        A222TraceProvider, \
+        "Debug", \
+        TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
+        TraceLoggingFunctionName(), \
+        __VA_ARGS__)

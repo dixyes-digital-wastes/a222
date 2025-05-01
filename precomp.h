@@ -2,9 +2,10 @@
 
 #include <ntddk.h>
 #include <wdf.h>
+#include <evntrace.h>
 #include <ntintsafe.h>
-#include <preview/netadaptercx.h>
-#include <preview/netadapter.h>
+#include <netadaptercx.h>
+#include <netadapter.h>
 #include <netiodef.h>
 
 #include <net/checksum.h>
