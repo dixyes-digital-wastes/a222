@@ -34,7 +34,7 @@ NTSTATUS DriverEntry(
     status = TraceLoggingRegister(A222TraceProvider);
     if (!NT_SUCCESS(status)) {
         goto out;
-	}
+    }
     traceLoggingRegistered = 1;
 
     TraceEntry(
@@ -56,13 +56,13 @@ NTSTATUS DriverEntry(
         NULL
     );
     if (!NT_SUCCESS(status)) {
-		goto out;
-	}
+        goto out;
+    }
 
 out:
-	if (traceLoggingRegistered) {
-		TraceLoggingUnregister(A222TraceProvider);
-	}
+    if (!NT_SUCCESS(status) && traceLoggingRegistered) {
+        TraceLoggingUnregister(A222TraceProvider);
+    }
     return status;
 }
 
@@ -78,12 +78,13 @@ static NTSTATUS EvtDriverDeviceAdd(
     );
 
     NTSTATUS status;
+    NETADAPTER_INIT *adapterInit = NULL;
 
     // Initialize NetAdapter
     status = NetDeviceInitConfig(deviceInit);
     if (!NT_SUCCESS(status)) {
-		goto out;
-	}
+        goto out;
+    }
 
     WDF_OBJECT_ATTRIBUTES deviceAttributes;
     WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&deviceAttributes, A222_DEVICE);
@@ -99,8 +100,97 @@ static NTSTATUS EvtDriverDeviceAdd(
 
         WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnpPowerCallbacks);
     }
-    
+
+    {
+        // Setup Power Policy callbacks
+        WDF_POWER_POLICY_EVENT_CALLBACKS powerPolicyCallbacks;
+        WDF_POWER_POLICY_EVENT_CALLBACKS_INIT(&powerPolicyCallbacks);
+
+        powerPolicyCallbacks.EvtDeviceArmWakeFromSx = EvtDeviceArmWakeFromSx;
+        powerPolicyCallbacks.EvtDeviceDisarmWakeFromSx = EvtDeviceDisarmWakeFromSx;
+
+        WdfDeviceInitSetPowerPolicyEventCallbacks(deviceInit, &powerPolicyCallbacks);
+    }
+
+    WDFDEVICE wdfDevice;
+    status = WdfDeviceCreate(
+        &deviceInit,
+        &deviceAttributes,
+        &wdfDevice
+    );
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    // 我也不知道该多少
+    WdfDeviceSetAlignmentRequirement(wdfDevice, FILE_256_BYTE_ALIGNMENT);
+
+    // 不知道对不对
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idleSettings;
+    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idleSettings, IdleCannotWakeFromS0);
+    idleSettings.UserControlOfIdleSettings = IdleAllowUserControl;
+
+    status = WdfDeviceAssignS0IdleSettings(wdfDevice, &idleSettings);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    // if_re里注释掉了，不知道为啥
+    // WDF_DEVICE_POWER_POLICY_WAKE_SETTINGS wakeSettings;
+    // WDF_DEVICE_POWER_POLICY_WAKE_SETTINGS_INIT(&wakeSettings);
+    // wakeSettings.UserControlOfWakeSettings = WakeAllowUserControl;
+
+    // status = WdfDeviceAssignSxWakeSettings(wdfDevice, &wakeSettings);
+    // if (!NT_SUCCESS(status)) {
+    //     goto out;
+    // }
+
+    adapterInit = NetAdapterInitAllocate(wdfDevice);
+    if (adapterInit == NULL) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+
+    NET_ADAPTER_DATAPATH_CALLBACKS datapathCallbacks;
+    NET_ADAPTER_DATAPATH_CALLBACKS_INIT(
+        &datapathCallbacks,
+        EvtAdapterCreateTxQueue,
+        EvtAdapterCreateRxQueue);
+
+    NetAdapterInitSetDatapathCallbacks(
+        adapterInit,
+        &datapathCallbacks);
+
+    WDF_OBJECT_ATTRIBUTES adapterAttributes;
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&adapterAttributes, A222_ADAPTER);
+
+    NETADAPTER netAdapter;
+    status = NetAdapterCreate(
+        adapterInit,
+        &adapterAttributes,
+        &netAdapter
+    );
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    A222_ADAPTER *adapter = A222GetAdapterContext(netAdapter);
+    A222_DEVICE *device = A222GetDeviceContext(wdfDevice);
+
+    device->Adapter = adapter;
+
+    status = InitializeAdapterContext(adapter, wdfDevice, netAdapter);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    //RtInterruptCreate
+
 out:
+    if (adapterInit != NULL) {
+        NetAdapterInitFree(adapterInit);
+    }
+    TraceExitResult(status);
     return status;
 }
 

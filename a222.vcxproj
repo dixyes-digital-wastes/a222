@@ -26,6 +26,7 @@
       <PrecompiledHeader>Create</PrecompiledHeader>
       <PrecompiledHeaderFile>precomp.h</PrecompiledHeaderFile>
     </ClCompile>
+    <ClCompile Include="adapter.c" />
     <ClCompile Include="device.c" />
     <ClCompile Include="power.c" />
   </ItemGroup>

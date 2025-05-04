@@ -79,7 +79,7 @@ NTSTATUS EvtDevicePrepareHardware(
     UNREFERENCED_PARAMETER(resourcesTranslated);
 
     A222_ADAPTER *adapter = A222GetDeviceContext(device)->Adapter;
-    
+
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
         TraceLoggingPointer(resourcesRaw, "ResourcesRaw"),

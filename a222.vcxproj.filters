@@ -22,7 +22,7 @@
     <None Include="ReadMe.txt" />
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="a222.inf">
+    <Inf Include="a222.inx">
       <Filter>Driver Files</Filter>
     </Inf>
   </ItemGroup>
@@ -47,6 +47,9 @@
     </ClInclude>
   </ItemGroup>
   <ItemGroup>
+    <ClCompile Include="adapter.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="device.c">
       <Filter>Source Files</Filter>
     </ClCompile>

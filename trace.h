@@ -19,6 +19,14 @@ TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
         TraceLoggingFunctionName(), \
         __VA_ARGS__)
 
+#define TraceExitResult(result) \
+    TraceLoggingWrite( \
+        A222TraceProvider, \
+        "FunctionExitResult", \
+        TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
+        TraceLoggingFunctionName(), \
+        TraceLoggingNTStatus((result), "Status"))
+
 #define TraceDebug(...) \
     TraceLoggingWrite( \
         A222TraceProvider, \

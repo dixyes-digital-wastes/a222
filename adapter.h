@@ -1,10 +1,7 @@
-
-#ifndef _ADAPTER_H
-#define _ADAPTER_H
+#pragma once
 
 typedef struct _A222_ADAPTER
 {
-    
     // WDF handles associated with this context
     NETADAPTER NetAdapter;
     WDFDEVICE WdfDevice;
@@ -113,4 +110,14 @@ typedef struct _A222_ADAPTER
     //bool RssEnabled;
 } A222_ADAPTER;
 
-#endif // _ADAPTER_H
+NTSTATUS 
+InitializeAdapterContext(
+    _In_ A222_ADAPTER *adapter,
+    _In_ WDFDEVICE device,
+    _In_ NETADAPTER netAdapter
+);
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(A222_ADAPTER, A222GetAdapterContext);
+
+EVT_NET_ADAPTER_CREATE_TXQUEUE   EvtAdapterCreateTxQueue;
+EVT_NET_ADAPTER_CREATE_RXQUEUE   EvtAdapterCreateRxQueue;
