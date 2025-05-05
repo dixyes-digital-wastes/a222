@@ -7,6 +7,8 @@ typedef struct _A222_ADAPTER
     WDFDEVICE WdfDevice;
     WDFDMAENABLER DmaEnabler;
 
+    PVOID volatile ConfRegBase;
+
     //// Handle to default Tx and Rx Queues
     //NETPACKETQUEUE TxQueue;
     //NETPACKETQUEUE RxQueues[];
@@ -109,6 +111,12 @@ typedef struct _A222_ADAPTER
     //RT_LSO_OFFLOAD LSOv6;
     //bool RssEnabled;
 } A222_ADAPTER;
+
+#define A222WriteReg(adapter, offset, value) \
+    WRITE_REGISTER_ULONG((PULONG)((intptr_t)(adapter)->ConfRegBase + offset), (value))
+
+#define A222ReadReg(adapter, offset) \
+    READ_REGISTER_ULONG((PULONG)((intptr_t)(adapter)->ConfRegBase + offset))
 
 NTSTATUS 
 InitializeAdapterContext(
