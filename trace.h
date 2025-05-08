@@ -35,6 +35,14 @@ TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
         TraceLoggingFunctionName(), \
         __VA_ARGS__)
 
+#define TraceInfo(...) \
+    TraceLoggingWrite( \
+        A222TraceProvider, \
+        "Info", \
+        TraceLoggingLevel(TRACE_LEVEL_INFORMATION), \
+        TraceLoggingFunctionName(), \
+        __VA_ARGS__)
+
 #define TraceError(...) \
     TraceLoggingWrite( \
         A222TraceProvider, \
@@ -42,3 +50,11 @@ TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
         TraceLoggingLevel(TRACE_LEVEL_ERROR), \
         TraceLoggingFunctionName(), \
         __VA_ARGS__)
+
+#define TraceIRQL() \
+    TraceLoggingWrite( \
+        A222TraceProvider, \
+        "IRQL", \
+        TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
+        TraceLoggingFunctionName(), \
+        TraceLoggingInt32(KeGetCurrentIrql(), "CurrentIRQL"))

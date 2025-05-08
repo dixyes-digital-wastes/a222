@@ -18,16 +18,14 @@
 #define A222_CRQ_TAIL_REG  0x27024
 #define A222_CRQ_HEAD_REG  0x27028
 
-#pragma pack(push, 1)
-typedef struct _A222CmdDesc
-{
-    USHORT opcode;
-    USHORT flags;
-    USHORT ret;
-    USHORT reserved;
-    ULONG data[6];
-} A222CmdDesc;
-#pragma pack(pop)
+#define A222_CMQ_DESC_NUM 1024
+#define A222_CMQ_DESC_NUM_SHIFT 3
+#define A222_CMQ_ENABLE (1 << 16)
 
+#define A222_CMD_FLAG_IN (1 << 0)
+#define A222_CMD_FLAG_WR (1 << 3)
+#define A222_CMD_FLAG_NO_INTR (1 << 4)
+
+#define A222_OPC_QUERY_FW_VER 0x0001
 
 #define A222_MAX_MTU 9728

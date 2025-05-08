@@ -1,5 +1,7 @@
 #pragma once
 
+#include "command.h"
+
 typedef struct _A222_ADAPTER
 {
     // WDF handles associated with this context
@@ -8,6 +10,8 @@ typedef struct _A222_ADAPTER
     WDFDMAENABLER DmaEnabler;
 
     PVOID volatile ConfRegBase;
+
+    A222CmdQueue CSQ;
 
     //// Handle to default Tx and Rx Queues
     //NETPACKETQUEUE TxQueue;
