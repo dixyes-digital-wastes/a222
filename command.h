@@ -17,7 +17,7 @@ typedef struct _A222CmdQueue
     FAST_MUTEX lock;
     A222CmdDesc *queue;
     USHORT nextToUse;
-    USHORT usTimeout;
+    USHORT usTimeout; // default timeout in microseconds
 } A222CmdQueue;
 
 typedef struct _A222FirmwareVersion
@@ -46,10 +46,13 @@ typedef struct _A222PFResources
     USHORT TQPNum;
     USHORT BufSize;
     USHORT MSIXCapLocalIDBaseNIC;
-    USHORT MSIXCapLocalIDBaseROCEE;
-    USHORT PFInteruptVectorNumber;
+    USHORT MSIXCapLocalIDNumberNIC;
+    USHORT PFInteruptVectorNumberROCE;
     USHORT PFOwnFunctionNumber;
-    ULONG Reserved[3];
+    USHORT TxBufSize;
+    USHORT DvBufSize;
+    USHORT ExtTQPNum;
+    BYTE Reserved[6];
 } A222PFResources;
 
 #pragma pack(pop)
@@ -62,7 +65,8 @@ NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER *adapter,
     _In_ A222CmdQueue *cmdQueue,
     _Inout_ A222CmdDesc *cmdDesc,
-    _In_ USHORT cmdCount
+    _In_ USHORT cmdCount,
+    _In_ USHORT usTimeout // 0 for default timeout
 );
 
 NTSTATUS QueryFirmwareVersionSync(
@@ -78,4 +82,8 @@ NTSTATUS QueryFunctionStatus(
 NTSTATUS QueryPFResources(
     _In_ A222_ADAPTER *adapter,
     _Out_ A222PFResources *pfResources
+);
+
+NTSTATUS ClearHardwareResource(
+    _In_ A222_ADAPTER *adapter
 );

@@ -18,7 +18,8 @@ typedef struct _A222_ADAPTER
     // immutable information
     ULONG FirmwareVersion;
     ULONG HardwareRevision;
-    ULONG MSICount;
+    // ULONG MSICount;
+    BYTE MACId;
 
     //// Handle to default Tx and Rx Queues
     //NETPACKETQUEUE TxQueue;

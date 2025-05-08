@@ -69,7 +69,8 @@ NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER *adapter,
     _In_ A222CmdQueue *cmdQueue,
     _Inout_ A222CmdDesc *cmdDesc,
-    _In_ USHORT cmdCount
+    _In_ USHORT cmdCount,
+    _In_ USHORT usTimeout
 ) {
     TraceEntry(
         TraceLoggingPointer(cmdQueue, "CmdQueue"),
@@ -81,6 +82,9 @@ NTSTATUS ExecuteCommandsSync(
     USHORT nextToUse = cmdQueue->nextToUse;
 
     ExAcquireFastMutex(&cmdQueue->lock);
+    if (usTimeout == 0) {
+        usTimeout = cmdQueue->usTimeout;
+    }
 
     if (cmdCount > A222_CMQ_DESC_NUM) {
         status = STATUS_INVALID_PARAMETER;
@@ -117,7 +121,8 @@ NTSTATUS ExecuteCommandsSync(
 
     // 等命令执行完毕
     DWORD commandDone = FALSE;
-    for (USHORT i = 0; i < cmdQueue->usTimeout; i++) {
+    USHORT i = 0;
+    for (; i < usTimeout; i++) {
         // 头==尾，说明命令执行完毕
         if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == nextToUse) {
             commandDone = TRUE;
@@ -137,6 +142,11 @@ NTSTATUS ExecuteCommandsSync(
         );
         goto out;
     }
+
+    TraceDebug(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt16(i, "CommandLoopCount")
+    );
 
     // 读取命令返回值
     if (cmdCount + nextToUse <= A222_CMQ_DESC_NUM) {
@@ -183,7 +193,7 @@ NTSTATUS QueryFirmwareVersionSync(
         .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
     };
 
-    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
     if (!NT_SUCCESS(status)) {
         goto out;
     }
@@ -210,7 +220,8 @@ NTSTATUS QueryFunctionStatus(
         .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
     };
 
-    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
+    // linux驱动里这个命令有5次重试，间隔1-2ms
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 10000);
     if (!NT_SUCCESS(status)) {
         goto out;
     }
@@ -233,16 +244,40 @@ NTSTATUS QueryPFResources(
     NTSTATUS status = STATUS_SUCCESS;
 
     A222CmdDesc cmdDesc = { 
-        .opcode = A222_OPC_QUERY_FUNC_STATUS,
+        .opcode = A222_OPC_QUERY_PF_RSRC,
         .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
     };
 
-    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
     if (!NT_SUCCESS(status)) {
         goto out;
     }
 
     *pfResources = *(A222PFResources*)cmdDesc.data;
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+NTSTATUS ClearHardwareResource(
+    _In_ A222_ADAPTER *adapter
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDesc = { 
+        .opcode = A222_OPC_CLEAR_HW_RESOURCE,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN
+    };
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
 out:
     TraceExitResult(status);
     return status;

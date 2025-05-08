@@ -255,6 +255,17 @@ static NTSTATUS InitializeHardware(
             status = STATUS_INVALID_PARAMETER;
             goto out;
         }
+        // TODO: REV3 hclge_comm_firmware_compat_config
+
+        status = ClearHardwareResource(adapter);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to clear hardware resource", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
 
         // 这个是给VF用的，我们暂且不支持VF，就判断一下如果不是done就退出（linux驱动行为）
         A222FunctionStatus functionStatus = { 0 };
@@ -288,6 +299,7 @@ static NTSTATUS InitializeHardware(
             status = STATUS_INVALID_DEVICE_STATE;
             goto out;
         }
+        adapter->MACId = functionStatus.MACId & 0xf; // TODO: macro
 
         A222PFResources pfResources = { 0 };
         status = QueryPFResources(adapter, &pfResources);
@@ -304,11 +316,13 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt16(pfResources.TQPNum, "TQPNum"),
             TraceLoggingHexUInt16(pfResources.BufSize, "BufSize"),
             TraceLoggingHexUInt16(pfResources.MSIXCapLocalIDBaseNIC, "MSIXCapLocalIDBaseNIC"),
-            TraceLoggingHexUInt16(pfResources.MSIXCapLocalIDBaseROCEE, "MSIXCapLocalIDBaseROCEE"),
-            TraceLoggingHexUInt16(pfResources.PFInteruptVectorNumber, "PFInteruptVectorNumber"),
-            TraceLoggingHexUInt16(pfResources.PFOwnFunctionNumber, "PFOwnFunctionNumber")
+            TraceLoggingHexUInt16(pfResources.MSIXCapLocalIDNumberNIC, "MSIXCapLocalIDNumberNIC"),
+            TraceLoggingHexUInt16(pfResources.PFInteruptVectorNumberROCE, "PFInteruptVectorNumberROCE"),
+            TraceLoggingHexUInt16(pfResources.PFOwnFunctionNumber, "PFOwnFunctionNumber"),
+            TraceLoggingHexUInt16(pfResources.TxBufSize, "TxBufSize"),
+            TraceLoggingHexUInt16(pfResources.DvBufSize, "DvBufSize"),
+            TraceLoggingHexUInt16(pfResources.ExtTQPNum, "ExtTQPNum")
         );
-        adapter->MSICount = pfResources.PFInteruptVectorNumber; // le16, 高8bit
     }
 
     playground(adapter);
