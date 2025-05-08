@@ -80,17 +80,6 @@ NTSTATUS ExecuteCommandsSync(
     NTSTATUS status = STATUS_SUCCESS;
     USHORT nextToUse = cmdQueue->nextToUse;
 
-    KIRQL irql = KeGetCurrentIrql();
-    if (irql >= DISPATCH_LEVEL) {
-        status = STATUS_INVALID_DEVICE_STATE;
-        TraceError(
-            TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Invalid IRQL", "Error"),
-            TraceLoggingNTStatus(status, "Status")
-        );
-        goto out;
-    }
-
     ExAcquireFastMutex(&cmdQueue->lock);
 
     if (cmdCount > A222_CMQ_DESC_NUM) {
@@ -178,9 +167,9 @@ out:
     return status;
 }
 
-NTSTATUS GetFirmwareVersionSync(
+NTSTATUS QueryFirmwareVersionSync(
     _In_ A222_ADAPTER* adapter,
-    _Out_ ULONG* version
+    _Out_ A222FirmwareVersion* version
 ) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -189,16 +178,71 @@ NTSTATUS GetFirmwareVersionSync(
 
     NTSTATUS status = STATUS_SUCCESS;
 
-    A222CmdDesc cmdDesc[1] = { 0 };
-    cmdDesc[0].opcode = A222_OPC_QUERY_FW_VER;
-    cmdDesc[0].flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR;
+    A222CmdDesc cmdDesc = { 
+        .opcode = A222_OPC_QUERY_FW_VER,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
+    };
 
-    status = ExecuteCommandsSync(adapter, &adapter->CSQ, cmdDesc, 1);
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
     if (!NT_SUCCESS(status)) {
         goto out;
     }
 
-    *version = cmdDesc[0].data[0];
+    *version = *(A222FirmwareVersion*)cmdDesc.data;
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+NTSTATUS QueryFunctionStatus(
+    _In_ A222_ADAPTER* adapter,
+    _Out_ A222FunctionStatus* funcStatus
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingPointer(funcStatus, "FunctionStatus")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDesc = { 
+        .opcode = A222_OPC_QUERY_FUNC_STATUS,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
+    };
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    *funcStatus = *(A222FunctionStatus*)cmdDesc.data;
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+NTSTATUS QueryPFResources(
+    _In_ A222_ADAPTER* adapter,
+    _Out_ A222PFResources* pfResources
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingPointer(pfResources, "PFResources")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDesc = { 
+        .opcode = A222_OPC_QUERY_FUNC_STATUS,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
+    };
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    *pfResources = *(A222PFResources*)cmdDesc.data;
 out:
     TraceExitResult(status);
     return status;

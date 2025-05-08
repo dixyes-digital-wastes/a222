@@ -134,6 +134,62 @@ static NTSTATUS InitializeHardware(
         TraceLoggingPointer(resourcesTranslated, "ResourcesTranslated")
     );
     NTSTATUS status = STATUS_SUCCESS;
+    BYTE pciRevision = 0;
+
+    // 获取PCI revision（从pci配置空间获取）
+    {
+        BUS_INTERFACE_STANDARD busInterface = { 0 };
+        PCI_COMMON_HEADER pciHeader = { 0 };
+        // 这个GUID居然在WDM里，WDF想用自己声明了
+        const GUID _GUID_BUS_INTERFACE_STANDARD = {
+            0x496B8280L, 0x6F25, 0x11D0, {0xBE, 0xAF, 0x08, 0x00, 0x2B, 0xE2, 0x09, 0x2F}
+        };
+        status = WdfFdoQueryForInterface(
+            adapter->WdfDevice,
+            &_GUID_BUS_INTERFACE_STANDARD,
+            (PINTERFACE)&busInterface,
+            sizeof(busInterface),
+            1,
+            NULL
+        );
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to query bus interface", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+        ULONG read = busInterface.GetBusData(
+            busInterface.Context,
+            PCI_WHICHSPACE_CONFIG,
+            &pciHeader,
+            0, // offset
+            sizeof(pciHeader) // length
+        );
+        if (read != sizeof(pciHeader)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to read PCI config space", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+        TraceDebug(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingHexUInt16(pciHeader.VendorID, "VendorID"),
+            TraceLoggingHexUInt16(pciHeader.DeviceID, "DeviceID"),
+            TraceLoggingHexUInt16(pciHeader.Command, "Command"),
+            TraceLoggingHexUInt16(pciHeader.Status, "Status"),
+            TraceLoggingHexUInt8(pciHeader.RevisionID, "RevisionID"),
+            TraceLoggingHexUInt8(pciHeader.ProgIf, "ProgIf"),
+            TraceLoggingHexUInt8(pciHeader.SubClass, "SubClass"),
+            TraceLoggingHexUInt8(pciHeader.BaseClass, "BaseClass")
+        );
+
+        pciRevision = pciHeader.RevisionID;
+    }
 
     status = GetResource(adapter, resourcesRaw, resourcesTranslated);
     if (!NT_SUCCESS(status)) {
@@ -165,20 +221,95 @@ static NTSTATUS InitializeHardware(
         goto out;
     }
 
-    ULONG version = 0;
-    status = GetFirmwareVersionSync(adapter, &version);
-    if (!NT_SUCCESS(status)) {
-        TraceError(
+    // 获取一些信息
+    {
+        A222FirmwareVersion firmwareVersion = { 0 };
+        status = QueryFirmwareVersionSync(adapter, &firmwareVersion);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to get firmware version", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+        TraceInfo(
             TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Failed to get firmware version", "Error"),
-            TraceLoggingNTStatus(status, "Status")
+            TraceLoggingHexUInt32(firmwareVersion.FirmwareVersion, "FirmwareVersion"),
+            TraceLoggingHexUInt32(firmwareVersion.HardwareVersion, "HardwareVersion"),
+            TraceLoggingHexUInt32(firmwareVersion.APICapabilities, "APICapabilities")
         );
-        goto out;
+        adapter->FirmwareVersion = firmwareVersion.FirmwareVersion;
+        adapter->HardwareRevision = firmwareVersion.HardwareVersion << 8 |
+            pciRevision;
+        if (
+            adapter->HardwareRevision != A222_HARDWARE_REV1 &&
+            adapter->HardwareRevision != A222_HARDWARE_REV2 &&
+            adapter->HardwareRevision != A222_HARDWARE_REV3
+        ) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Invalid hardware revision", "Error"),
+                TraceLoggingHexUInt32(adapter->HardwareRevision, "HardwareRevision")
+            );
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+
+        // 这个是给VF用的，我们暂且不支持VF，就判断一下如果不是done就退出（linux驱动行为）
+        A222FunctionStatus functionStatus = { 0 };
+        status = QueryFunctionStatus(adapter, &functionStatus);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to query function status", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+        TraceInfo(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingHexUInt32(functionStatus.VFRSTState[0], "VFRSTState0"),
+            TraceLoggingHexUInt32(functionStatus.VFRSTState[1], "VFRSTState1"),
+            TraceLoggingHexUInt32(functionStatus.VFRSTState[2], "VFRSTState2"),
+            TraceLoggingHexUInt32(functionStatus.VFRSTState[3], "VFRSTState3"),
+            TraceLoggingHexUInt8(functionStatus.PFState, "PFState"),
+            TraceLoggingHexUInt8(functionStatus.MACId, "MACId"),
+            TraceLoggingHexUInt8(functionStatus.PFCountInMAC, "PFCountInMAC"),
+            TraceLoggingHexUInt8(functionStatus.PFNum, "PFNum"),
+            TraceLoggingHexUInt8(functionStatus.VFNum, "VFNum")
+        );
+        if (!(functionStatus.PFState & A222_PF_STATE_DONE)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("PF state is not done", "Error"),
+                TraceLoggingHexUInt8(functionStatus.PFState, "PFState")
+            );
+            status = STATUS_INVALID_DEVICE_STATE;
+            goto out;
+        }
+
+        A222PFResources pfResources = { 0 };
+        status = QueryPFResources(adapter, &pfResources);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to query PF resources", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+        TraceDebug(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingHexUInt16(pfResources.TQPNum, "TQPNum"),
+            TraceLoggingHexUInt16(pfResources.BufSize, "BufSize"),
+            TraceLoggingHexUInt16(pfResources.MSIXCapLocalIDBaseNIC, "MSIXCapLocalIDBaseNIC"),
+            TraceLoggingHexUInt16(pfResources.MSIXCapLocalIDBaseROCEE, "MSIXCapLocalIDBaseROCEE"),
+            TraceLoggingHexUInt16(pfResources.PFInteruptVectorNumber, "PFInteruptVectorNumber"),
+            TraceLoggingHexUInt16(pfResources.PFOwnFunctionNumber, "PFOwnFunctionNumber")
+        );
+        adapter->MSICount = pfResources.PFInteruptVectorNumber; // le16, 高8bit
     }
-    TraceInfo(
-        TraceLoggingPointer(adapter, "Adapter"),
-        TraceLoggingHexUInt32(version, "FirmwareVersion")
-    );
 
     playground(adapter);
 

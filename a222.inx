@@ -25,16 +25,16 @@ a222.sys  = 1,,
 ;*****************************************
 
 [Manufacturer]
-%Provider% = dixyes,NT$ARCH$.10.0...16299 ; NetAdapter support introduced in build 16299
+%Provider% = dixyes,NT$ARCH$.10.0...22621 ; We are using netadaptercx 2.3 at least 22621
 
-[dixyes.NT$ARCH$.10.0...16299]
+[dixyes.NT$ARCH$.10.0...22621]
 %A220.DeviceDesc% = HNS3, PCI\VEN_19E5&DEV_A220
 %A221.DeviceDesc% = HNS3, PCI\VEN_19E5&DEV_A221
 %A222.DeviceDesc% = HNS3, PCI\VEN_19E5&DEV_A222
 %A223.DeviceDesc% = HNS3, PCI\VEN_19E5&DEV_A223
 
 [HNS3.NT]
-CopyFiles = File_Copy
+CopyFiles               = File_Copy
 AddReg                  = ndi.reg
 
 FeatureScore            = 0xFE

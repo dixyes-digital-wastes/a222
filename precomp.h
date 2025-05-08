@@ -1,6 +1,7 @@
 #pragma once
 
 #include <ntddk.h>
+#include <wdmguid.h>
 #include <wdf.h>
 #include <evntrace.h>
 #include <ntintsafe.h>

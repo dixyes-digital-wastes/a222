@@ -9,9 +9,16 @@ typedef struct _A222_ADAPTER
     WDFDEVICE WdfDevice;
     WDFDMAENABLER DmaEnabler;
 
+    // main configuration register base address
     PVOID volatile ConfRegBase;
 
+    // command queue
     A222CmdQueue CSQ;
+
+    // immutable information
+    ULONG FirmwareVersion;
+    ULONG HardwareRevision;
+    ULONG MSICount;
 
     //// Handle to default Tx and Rx Queues
     //NETPACKETQUEUE TxQueue;
@@ -20,10 +27,10 @@ typedef struct _A222_ADAPTER
     //// Pointer to interrupt object
     ////A222_INTERRUPT* Interrupt;
 
-    //// configuration
-    //NET_ADAPTER_LINK_LAYER_ADDRESS PermanentAddress;
-    //NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
-    //BOOLEAN OverrideAddress;
+    // configuration
+    NET_ADAPTER_LINK_LAYER_ADDRESS PermanentAddress;
+    NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
+    BOOLEAN OverrideAddress;
 
     //ULONG NumTcb;             // Total number of TCBs
 
