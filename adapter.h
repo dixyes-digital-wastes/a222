@@ -2,6 +2,24 @@
 
 #include "command.h"
 
+typedef struct _A222Capability
+{
+    UINT64 E25G : 1;
+    UINT64 RoCESupport : 1;
+    UINT64 MACSecSupport : 1;
+    UINT64 Reserved : 61;
+} A222Capability;
+
+// typedef struct _A222DevSpec 
+// {
+//     ULONG MACEntryNumber;
+//     ULONG MngEntryNumber;
+//     ULONG MaxTMRate;
+//     USHORT RSSIndirectionTableSize;
+//     USHORT RSSKeySize;
+
+// } A222DevSpec;
+
 typedef struct _A222_ADAPTER
 {
     // WDF handles associated with this context
@@ -15,10 +33,18 @@ typedef struct _A222_ADAPTER
     // command queue
     A222CmdQueue CSQ;
 
-    // immutable information
-    ULONG FirmwareVersion;
-    ULONG HardwareRevision;
-    // ULONG MSICount;
+    // some information
+    A222Capability Capabilities; // immutable
+    ULONG FirmwareVersion; // immutable
+    ULONG HardwareRevision; // immutable
+    ULONG PktBufSize;
+    ULONG TxBufSize;
+    ULONG DvBufSize;
+    ULONG MacStatRegNum; // kinda of confusing, only 87 for V1
+    USHORT NICMSICount;
+    USHORT ROCEMSICount;
+    USHORT MSICount;
+    USHORT TQPNum;
     BYTE MACId;
 
     //// Handle to default Tx and Rx Queues

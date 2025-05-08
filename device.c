@@ -1,6 +1,7 @@
 
 #include "precomp.h"
 
+#include "common.h"
 #include "device.h"
 #include "trace.h"
 #include "a222_magics.h"
@@ -187,6 +188,37 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt8(pciHeader.SubClass, "SubClass"),
             TraceLoggingHexUInt8(pciHeader.BaseClass, "BaseClass")
         );
+        if (pciHeader.VendorID != A222_PCI_VENDOR_ID) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Invalid vendor ID", "Error"),
+                TraceLoggingHexUInt16(pciHeader.VendorID, "VendorID")
+            );
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+        switch (pciHeader.DeviceID) {
+            case A222_PCI_DEVICE_ID_GE:
+                break;
+            case A222_PCI_DEVICE_ID_25GE_RDMA_MACSEC:
+                adapter->Capabilities.MACSecSupport = 1;
+                // fallthrough
+            case A222_PCI_DEVICE_ID_25GE_RDMA:
+                adapter->Capabilities.RoCESupport = 1;
+                // fallthrough
+            case A222_PCI_DEVICE_ID_25GE:
+                adapter->Capabilities.E25G = 1;
+                break;
+                // TODO: 虽然不太可能do：A224, A225, A226, A228, A22E, A22F
+            default:
+                TraceError(
+                    TraceLoggingPointer(adapter, "Adapter"),
+                    TraceLoggingString("Unsupported device ID", "Error"),
+                    TraceLoggingHexUInt16(pciHeader.DeviceID, "DeviceID")
+                );
+                status = STATUS_INVALID_PARAMETER;
+                goto out;
+        }
 
         pciRevision = pciHeader.RevisionID;
     }
@@ -211,6 +243,7 @@ static NTSTATUS InitializeHardware(
         goto out;
     }
 
+    // hclge_comm_cmd_queue_init
     status = InitCommandQueue(adapter);
     if (!NT_SUCCESS(status)) {
         TraceError(
@@ -222,7 +255,9 @@ static NTSTATUS InitializeHardware(
     }
 
     // 获取一些信息
+
     {
+        // hclge_comm_cmd_init
         A222FirmwareVersion firmwareVersion = { 0 };
         status = QueryFirmwareVersionSync(adapter, &firmwareVersion);
         if (!NT_SUCCESS(status)) {
@@ -243,7 +278,8 @@ static NTSTATUS InitializeHardware(
         adapter->HardwareRevision = firmwareVersion.HardwareVersion << 8 |
             pciRevision;
         if (
-            adapter->HardwareRevision != A222_HARDWARE_REV1 &&
+            // V1 疑似没存在过？
+            // adapter->HardwareRevision != A222_HARDWARE_REV1 &&
             adapter->HardwareRevision != A222_HARDWARE_REV2 &&
             adapter->HardwareRevision != A222_HARDWARE_REV3
         ) {
@@ -256,17 +292,22 @@ static NTSTATUS InitializeHardware(
             goto out;
         }
         // TODO: REV3 hclge_comm_firmware_compat_config
+    }
 
-        status = ClearHardwareResource(adapter);
-        if (!NT_SUCCESS(status)) {
-            TraceError(
-                TraceLoggingPointer(adapter, "Adapter"),
-                TraceLoggingString("Failed to clear hardware resource", "Error"),
-                TraceLoggingNTStatus(status, "Status")
-            );
-            goto out;
-        }
+    // hclge_clear_hw_resource
+    status = ClearHardwareResource(adapter);
+    if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to clear hardware resource", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
 
+    // hclge_get_cap
+    {
+        //  hclge_query_function_status
         // 这个是给VF用的，我们暂且不支持VF，就判断一下如果不是done就退出（linux驱动行为）
         A222FunctionStatus functionStatus = { 0 };
         status = QueryFunctionStatus(adapter, &functionStatus);
@@ -300,7 +341,10 @@ static NTSTATUS InitializeHardware(
             goto out;
         }
         adapter->MACId = functionStatus.MACId & 0xf; // TODO: macro
+    }
 
+    {
+        // hclge_query_pf_resource
         A222PFResources pfResources = { 0 };
         status = QueryPFResources(adapter, &pfResources);
         if (!NT_SUCCESS(status)) {
@@ -323,7 +367,95 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt16(pfResources.DvBufSize, "DvBufSize"),
             TraceLoggingHexUInt16(pfResources.ExtTQPNum, "ExtTQPNum")
         );
+        adapter->TQPNum = pfResources.TQPNum + pfResources.ExtTQPNum;
+        adapter->PktBufSize = pfResources.BufSize << 7; // TODO: macro
+        
+        if (pfResources.TxBufSize) {
+            adapter->TxBufSize = pfResources.TxBufSize << 7; // TODO: macro
+        } else {
+            adapter->TxBufSize = A222_DEFAULT_TX_BUF_SIZE;
+        }
+        adapter->TxBufSize = roundup(adapter->TxBufSize, A222_BUF_SIZE_UNIT);
+
+        if (pfResources.DvBufSize) {
+            adapter->DvBufSize = pfResources.DvBufSize << 7; // TODO: macro
+        } else {
+            adapter->DvBufSize = A222_DEFAULT_DV_BUF_SIZE;
+        }
+        adapter->DvBufSize = roundup(adapter->DvBufSize, A222_BUF_SIZE_UNIT);
+
+        adapter->NICMSICount = pfResources.MSIXCapLocalIDNumberNIC;
+        if (adapter->NICMSICount < A222_MIN_VECTOR_NUM) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Invalid NIC MSIX count", "Error"),
+                TraceLoggingHexUInt16(adapter->NICMSICount, "NICMSICount")
+            );
+            status = STATUS_INSUFFICIENT_RESOURCES;
+            goto out;
+        }
+
+        if (adapter->Capabilities.RoCESupport) {
+            adapter->ROCEMSICount = pfResources.PFInteruptVectorNumberROCE;
+            adapter->MSICount = adapter->NICMSICount + adapter->ROCEMSICount;
+        } else {
+            adapter->MSICount = adapter->NICMSICount;
+        }
     }
+
+    // hclge_query_dev_specs
+    {
+        if (adapter->HardwareRevision < A222_HARDWARE_REV3) {
+            // hclge_query_mac_stats_num
+            //  hclge_mac_query_reg_num
+            adapter->MacStatRegNum = A222_MAC_STATS_MAX_NUM_V1;
+            // TODO: devspec
+        } else {
+            // V3 懒得实现了，等我有了机器再说把
+            // TODO: V3
+            adapter->MacStatRegNum = A222_MAC_STATS_MAX_NUM_V2;
+            // devspec here
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Unsupported hardware revision", "Error"),
+                TraceLoggingHexUInt32(adapter->HardwareRevision, "HardwareRevision")
+            );
+            status = STATUS_INVALID_PARAMETER;
+            goto out;
+        }
+    }
+
+    // hclge_configure
+    {
+        A222Cfg cfg = { 0 };
+        status = GetCfgParam(adapter, &cfg);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to get configuration parameters", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+        TraceDebug(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingHexUInt8FixedArray(cfg.MACAddress.Address, 6, "MACAddress"),
+            TraceLoggingHexUInt32(cfg.NUMANodeMap, "NUMANodeMap"),
+            TraceLoggingHexUInt32(cfg.VFRSSSizeMax, "VFRSSSizeMax"),
+            TraceLoggingHexUInt32(cfg.PFRSSSizeMax, "PFRSSSizeMax"),
+            TraceLoggingHexUInt32(cfg.TxSpareBufSize, "TxSpareBufSize"),
+            TraceLoggingHexUInt16(cfg.TQPDescNum, "TQPDescNum"),
+            TraceLoggingHexUInt16(cfg.RxBufSize, "RxBufSize"),
+            TraceLoggingHexUInt16(cfg.UMVSpace, "UMVSpace"),
+            TraceLoggingHexUInt16(cfg.SpeedAbility, "SpeedAbility"),
+            TraceLoggingHexUInt8(cfg.TCCount, "TCCount"),
+            TraceLoggingHexUInt8(cfg.PhyAddress, "PhyAddress"),
+            TraceLoggingHexUInt8(cfg.DefaultSpeed, "DefaultSpeed"),
+            TraceLoggingHexUInt8(cfg.MediaType, "MediaType"),
+            TraceLoggingHexUInt8(cfg.VLANFilteringCapability, "VLANFilteringCapability")
+        );
+    }
+
 
     playground(adapter);
 

@@ -282,3 +282,63 @@ out:
     TraceExitResult(status);
     return status;
 }
+
+NTSTATUS GetCfgParam(
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222Cfg *cfg
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingPointer(cfg, "Cfg")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDescs[2] = { // TODO: macros
+        {
+            .opcode = A222_OPC_GET_CFG_PARAM,
+            .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
+        },
+        {
+            .opcode = A222_OPC_GET_CFG_PARAM,
+            .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
+        }
+    };
+    // magic (see hclge_get_cfg)
+    cmdDescs[0].data[0] = ((0 * 16) << 0) | ((16 / 4) << 24);
+    cmdDescs[1].data[0] = ((1 * 16) << 0) | ((16 / 4) << 24);
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, cmdDescs, 2, 0);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    A222CfgParam1 *cfgParam1 = (A222CfgParam1*)&cmdDescs[0].data[2];
+    A222CfgParam2 *cfgParam2 = (A222CfgParam2*)&cmdDescs[1].data[2];
+    cfg->TCCount = cfgParam1->TCCount;
+    cfg->TQPDescNum = cfgParam1->TQPDescNum;
+    cfg->PhyAddress = cfgParam1->PhyAddress;
+    cfg->MediaType = cfgParam1->MediaType;
+    cfg->RxBufSize = cfgParam1->RxBufSize;
+    cfg->MACAddress.Length = 6;
+    cfg->MACAddress.Address[0] = cfgParam1->LEMACAddress[0];
+    cfg->MACAddress.Address[1] = cfgParam1->LEMACAddress[1];
+    cfg->MACAddress.Address[2] = cfgParam1->LEMACAddress[2];
+    cfg->MACAddress.Address[3] = cfgParam1->LEMACAddress[3];
+    cfg->MACAddress.Address[4] = cfgParam1->LEMACAddress[4];
+    cfg->MACAddress.Address[5] = cfgParam1->LEMACAddress[5];
+    cfg->DefaultSpeed = cfgParam1->DefaultSpeed;
+    cfg->VFRSSSizeMax = cfgParam1->VFRSSSizeMax;
+    cfg->NUMANodeMap = cfgParam2->NUMANodeMap | (cfgParam2->ExtSpeedAbility << 8);
+    cfg->SpeedAbility = cfgParam2->SpeedAbility;
+    cfg->VLANFilteringCapability = cfgParam2->VLANFilteringCapability;
+    cfg->UMVSpace = cfgParam2->UMVSpace;
+    cfg->PFRSSSizeMax = cfgParam2->PFRSSSizeMaxShift ? 
+        1L << (UCHAR)(cfgParam2->PFRSSSizeMaxShift & 0x0F) :
+        cfgParam1->VFRSSSizeMax;
+    cfg->TxSpareBufSize = cfgParam2->TxSpareBufSizeDividedBy4k * 4096; // TODO: macros
+
+out:
+    TraceExitResult(status);
+    return status;
+}

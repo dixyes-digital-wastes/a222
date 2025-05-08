@@ -55,6 +55,71 @@ typedef struct _A222PFResources
     BYTE Reserved[6];
 } A222PFResources;
 
+// 但愿不会在大端序机器遇到这个网卡
+typedef struct _A222CfgParam1
+{
+    // 0 first desc 16 bytes
+    BYTE Reserved1;
+    // 1
+    BYTE TCCount; // traffic class
+    // 2
+    USHORT TQPDescNum;
+    // 4
+    BYTE PhyAddress;
+    // 5
+    BYTE MediaType;
+    // 6
+    USHORT RxBufSize;
+    // 8
+    BYTE LEMACAddress[6];
+    // 14
+    BYTE DefaultSpeed;
+    // 15
+    BYTE VFRSSSizeMax;
+    // 16
+} A222CfgParam1;
+
+typedef struct _A222CfgParam2
+{
+    // 16 second desc 16 bytes
+    ULONG NUMANodeMap;
+    // 20
+    BYTE SpeedAbility;
+    // 21
+    BYTE VLANFilteringCapability : 2;
+    // 21 2/8
+    BYTE ExtSpeedAbility : 6;
+    // 22
+    USHORT UMVSpace; // ???
+    // 24
+    USHORT PFRSSSizeMaxShift : 4;
+    // 24 4/16
+    USHORT TxSpareBufSizeDividedBy4k : 12; // Needs * 4096
+    // 26
+    USHORT Reserved2;
+    // 28
+    ULONG Reserved3;
+    // 32
+} A222CfgParam2;
+
+typedef struct _A222Cfg
+{
+    NET_ADAPTER_LINK_LAYER_ADDRESS MACAddress;
+    ULONG NUMANodeMap;
+    ULONG VFRSSSizeMax;
+    ULONG PFRSSSizeMax;
+    ULONG TxSpareBufSize;
+    USHORT TQPDescNum;
+    USHORT RxBufSize;
+    USHORT UMVSpace; // ???
+    USHORT SpeedAbility;
+    BYTE TCCount; // TC for traffic class
+    BYTE PhyAddress;
+    BYTE DefaultSpeed;
+    BYTE MediaType;
+    BYTE VLANFilteringCapability;
+} A222Cfg;
+
 #pragma pack(pop)
 
 NTSTATUS InitCommandQueue(
@@ -86,4 +151,9 @@ NTSTATUS QueryPFResources(
 
 NTSTATUS ClearHardwareResource(
     _In_ A222_ADAPTER *adapter
+);
+
+NTSTATUS GetCfgParam(
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222Cfg *cfg
 );
