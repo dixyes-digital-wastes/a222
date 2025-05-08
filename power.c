@@ -7,7 +7,7 @@
 _Use_decl_annotations_
 NTSTATUS EvtDeviceD0Entry(
     _In_ WDFDEVICE Device,
-    WDF_POWER_DEVICE_STATE previousState
+    _In_ WDF_POWER_DEVICE_STATE previousState
 ) {
     UNREFERENCED_PARAMETER(Device);
 

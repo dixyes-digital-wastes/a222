@@ -61,7 +61,7 @@ NTSTATUS InitCommandQueue(
 NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER* adapter,
     _In_ A222CmdQueue* cmdQueue,
-    _In_ A222CmdDesc* cmdDesc,
+    _Inout_ A222CmdDesc* cmdDesc,
     _In_ USHORT cmdCount
 );
 

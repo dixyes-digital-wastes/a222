@@ -17,13 +17,13 @@ EXTERN_C __declspec(code_seg("INIT")) DRIVER_INITIALIZE DriverEntry;
 static EVT_WDF_DRIVER_DEVICE_ADD EvtDriverDeviceAdd;
 static EVT_WDF_DRIVER_UNLOAD EvtDriverUnload;
 
-#ifdef ALLOC_PRAGMA
-#pragma alloc_text (INIT, DriverEntry)
-#pragma alloc_text (PAGE, EvtDriverDeviceAdd)
-#pragma alloc_text (PAGE, EvtDriverUnload)
-#endif
+// #ifdef ALLOC_PRAGMA
+// #pragma alloc_text (INIT, DriverEntry)
+// #pragma alloc_text (PAGE, EvtDriverDeviceAdd)
+// #pragma alloc_text (PAGE, EvtDriverUnload)
+// #endif
 
-
+_Use_decl_annotations_
 NTSTATUS DriverEntry(
     _In_ PDRIVER_OBJECT  driverObject,
     _In_ PUNICODE_STRING registryPath

@@ -1,7 +1,7 @@
 #pragma once
 
 // common hns3 magics, values are from linux kernel
-// comments are guessed, not real
+// comments are guessed, not confirmed
 
 #define A222_CONF_REG_SIZE 0x100000 // only for validation
 

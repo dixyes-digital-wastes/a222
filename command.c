@@ -66,9 +66,9 @@ out:
 // linux驱动里所有csq、crq发送的cmd都是带HCLGE_COMM_CMD_FLAG_NO_INTR的
 // 都要阻塞执行，所以就偷懒不实现异步cmd执行了
 NTSTATUS ExecuteCommandsSync(
-    _In_ A222_ADAPTER* adapter,
-    _In_ A222CmdQueue* cmdQueue,
-    _Inout_ A222CmdDesc* cmdDesc,
+    _In_ A222_ADAPTER *adapter,
+    _In_ A222CmdQueue *cmdQueue,
+    _Inout_ A222CmdDesc *cmdDesc,
     _In_ USHORT cmdCount
 ) {
     TraceEntry(
@@ -168,8 +168,8 @@ out:
 }
 
 NTSTATUS QueryFirmwareVersionSync(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222FirmwareVersion* version
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222FirmwareVersion *version
 ) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
