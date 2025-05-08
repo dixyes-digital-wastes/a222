@@ -7,7 +7,7 @@
 
 typedef struct _A222_DEVICE
 {
-    A222_ADAPTER* Adapter;
+    A222_ADAPTER *Adapter;
 } A222_DEVICE;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(A222_DEVICE, A222GetDeviceContext);

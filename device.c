@@ -6,7 +6,7 @@
 #include "a222_magics.h"
 
 static NTSTATUS GetResource(
-    A222_ADAPTER* adapter,
+    A222_ADAPTER *adapter,
     WDFCMRESLIST resourcesRaw,
     WDFCMRESLIST resourcesTranslated
 ) {
@@ -76,7 +76,7 @@ out:
 }
 
 static NTSTATUS RegisterScatterGatherDma(
-    _In_ A222_ADAPTER* adapter
+    _In_ A222_ADAPTER *adapter
 ) {
     NTSTATUS status = STATUS_SUCCESS;
 
@@ -110,7 +110,7 @@ out:
     return status;
 }
 
-static void playground(A222_ADAPTER* adapter) {
+static void playground(A222_ADAPTER *adapter) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter")
     );
@@ -124,7 +124,7 @@ out:
 }
 
 static NTSTATUS InitializeHardware(
-    _In_ A222_ADAPTER* adapter,
+    _In_ A222_ADAPTER *adapter,
     _In_ WDFCMRESLIST resourcesRaw,
     _In_ WDFCMRESLIST resourcesTranslated
 ) {
@@ -348,7 +348,7 @@ out:
 }
 
 static NTSTATUS ReleaseHardware(
-    _In_ A222_ADAPTER* adapter
+    _In_ A222_ADAPTER *adapter
 ) {
     UNREFERENCED_PARAMETER(adapter);
 
@@ -373,7 +373,7 @@ NTSTATUS EvtDeviceReleaseHardware(
 ) {
     UNREFERENCED_PARAMETER(resourcesTranslated);
 
-    A222_ADAPTER* adapter = A222GetDeviceContext(device)->Adapter;
+    A222_ADAPTER *adapter = A222GetDeviceContext(device)->Adapter;
 
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),

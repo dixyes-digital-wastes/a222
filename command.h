@@ -55,27 +55,27 @@ typedef struct _A222PFResources
 #pragma pack(pop)
 
 NTSTATUS InitCommandQueue(
-    _In_ A222_ADAPTER* adapter
+    _In_ A222_ADAPTER *adapter
 );
 
 NTSTATUS ExecuteCommandsSync(
-    _In_ A222_ADAPTER* adapter,
-    _In_ A222CmdQueue* cmdQueue,
-    _Inout_ A222CmdDesc* cmdDesc,
+    _In_ A222_ADAPTER *adapter,
+    _In_ A222CmdQueue *cmdQueue,
+    _Inout_ A222CmdDesc *cmdDesc,
     _In_ USHORT cmdCount
 );
 
 NTSTATUS QueryFirmwareVersionSync(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222FirmwareVersion* version
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222FirmwareVersion *version
 );
 
 NTSTATUS QueryFunctionStatus(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222FunctionStatus* funcStatus
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222FunctionStatus *funcStatus
 );
 
 NTSTATUS QueryPFResources(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222PFResources* pfResources
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222PFResources *pfResources
 );

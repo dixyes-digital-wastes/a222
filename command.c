@@ -7,7 +7,7 @@
 
 
 NTSTATUS InitCommandQueue(
-    _In_ A222_ADAPTER* adapter
+    _In_ A222_ADAPTER *adapter
 ) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter")
@@ -195,8 +195,8 @@ out:
 }
 
 NTSTATUS QueryFunctionStatus(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222FunctionStatus* funcStatus
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222FunctionStatus *funcStatus
 ) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -222,8 +222,8 @@ out:
 }
 
 NTSTATUS QueryPFResources(
-    _In_ A222_ADAPTER* adapter,
-    _Out_ A222PFResources* pfResources
+    _In_ A222_ADAPTER *adapter,
+    _Out_ A222PFResources *pfResources
 ) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
