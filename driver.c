@@ -6,6 +6,7 @@
 #include "driver.h"
 #include "power.h"
 #include "adapter.h"
+#include "interrupt.h"
 
 // d48b6e0c-c174-48fa-9570-bdfffbfa59e3
 TRACELOGGING_DEFINE_PROVIDER(
@@ -83,6 +84,11 @@ static NTSTATUS EvtDriverDeviceAdd(
     // Initialize NetAdapter
     status = NetDeviceInitConfig(deviceInit);
     if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(deviceInit, "DeviceInit"),
+            TraceLoggingString("Failed to configure NetDevice", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
@@ -101,16 +107,17 @@ static NTSTATUS EvtDriverDeviceAdd(
         WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnpPowerCallbacks);
     }
 
-    {
-        // Setup Power Policy callbacks
-        WDF_POWER_POLICY_EVENT_CALLBACKS powerPolicyCallbacks;
-        WDF_POWER_POLICY_EVENT_CALLBACKS_INIT(&powerPolicyCallbacks);
+    // if_re里注释掉了，不知道为啥
+    // {
+    //     // Setup Power Policy callbacks
+    //     WDF_POWER_POLICY_EVENT_CALLBACKS powerPolicyCallbacks;
+    //     WDF_POWER_POLICY_EVENT_CALLBACKS_INIT(&powerPolicyCallbacks);
 
-        powerPolicyCallbacks.EvtDeviceArmWakeFromSx = EvtDeviceArmWakeFromSx;
-        powerPolicyCallbacks.EvtDeviceDisarmWakeFromSx = EvtDeviceDisarmWakeFromSx;
+    //     powerPolicyCallbacks.EvtDeviceArmWakeFromSx = EvtDeviceArmWakeFromSx;
+    //     powerPolicyCallbacks.EvtDeviceDisarmWakeFromSx = EvtDeviceDisarmWakeFromSx;
 
-        WdfDeviceInitSetPowerPolicyEventCallbacks(deviceInit, &powerPolicyCallbacks);
-    }
+    //     WdfDeviceInitSetPowerPolicyEventCallbacks(deviceInit, &powerPolicyCallbacks);
+    // }
 
     WDFDEVICE wdfDevice;
     status = WdfDeviceCreate(
@@ -119,6 +126,11 @@ static NTSTATUS EvtDriverDeviceAdd(
         &wdfDevice
     );
     if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(deviceInit, "DeviceInit"),
+            TraceLoggingString("Failed to create WDF device", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
@@ -132,6 +144,11 @@ static NTSTATUS EvtDriverDeviceAdd(
 
     status = WdfDeviceAssignS0IdleSettings(wdfDevice, &idleSettings);
     if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(wdfDevice, "WdfDevice"),
+            TraceLoggingString("Failed to assign S0 idle settings", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
@@ -147,6 +164,10 @@ static NTSTATUS EvtDriverDeviceAdd(
 
     adapterInit = NetAdapterInitAllocate(wdfDevice);
     if (adapterInit == NULL) {
+        TraceError(
+            TraceLoggingPointer(wdfDevice, "WdfDevice"),
+            TraceLoggingString("Failed to allocate NetAdapterInit", "Error")
+        );
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
@@ -171,6 +192,11 @@ static NTSTATUS EvtDriverDeviceAdd(
         &netAdapter
     );
     if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(adapterInit, "AdapterInit"),
+            TraceLoggingString("Failed to create NetAdapter", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
@@ -181,10 +207,23 @@ static NTSTATUS EvtDriverDeviceAdd(
 
     status = InitializeAdapterContext(adapter, wdfDevice, netAdapter);
     if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to initialize adapter context", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
-    //RtInterruptCreate
+    status = CreateInterrupt(adapter);
+    if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to create interrupt", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
 
 out:
     if (adapterInit != NULL) {

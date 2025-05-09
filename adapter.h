@@ -20,6 +20,8 @@ typedef struct _A222Capability
 
 // } A222DevSpec;
 
+typedef struct _A222_INTERRUPT A222_INTERRUPT;
+
 typedef struct _A222_ADAPTER
 {
     // WDF handles associated with this context
@@ -34,6 +36,7 @@ typedef struct _A222_ADAPTER
     A222CmdQueue CSQ;
 
     // some information
+    A222Cfg Config;
     A222Capability Capabilities; // immutable
     ULONG FirmwareVersion; // immutable
     ULONG HardwareRevision; // immutable
@@ -52,10 +55,9 @@ typedef struct _A222_ADAPTER
     //NETPACKETQUEUE RxQueues[];
 
     //// Pointer to interrupt object
-    ////A222_INTERRUPT* Interrupt;
+    A222_INTERRUPT *Interrupt;
 
     // configuration
-    NET_ADAPTER_LINK_LAYER_ADDRESS PermanentAddress;
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
     BOOLEAN OverrideAddress;
 
@@ -167,3 +169,7 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(A222_ADAPTER, A222GetAdapterContext);
 
 EVT_NET_ADAPTER_CREATE_TXQUEUE   EvtAdapterCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE   EvtAdapterCreateRxQueue;
+
+NTSTATUS AdapterStart(
+    _In_ A222_ADAPTER *adapter
+);

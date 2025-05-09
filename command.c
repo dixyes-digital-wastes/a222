@@ -65,6 +65,8 @@ out:
 
 // linux驱动里所有csq、crq发送的cmd都是带HCLGE_COMM_CMD_FLAG_NO_INTR的
 // 都要阻塞执行，所以就偷懒不实现异步cmd执行了
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
 NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER *adapter,
     _In_ A222CmdQueue *cmdQueue,
@@ -315,6 +317,27 @@ NTSTATUS GetCfgParam(
 
     A222CfgParam1 *cfgParam1 = (A222CfgParam1*)&cmdDescs[0].data[2];
     A222CfgParam2 *cfgParam2 = (A222CfgParam2*)&cmdDescs[1].data[2];
+    TraceDebug(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingHexUInt8(cfgParam1->Reserved1, "CfgParam1.Reserved1"),
+        TraceLoggingHexUInt8(cfgParam1->TCCount, "CfgParam1.TCCount"),
+        TraceLoggingHexUInt16(cfgParam1->TQPDescNum, "CfgParam1.TQPDescNum"),
+        TraceLoggingHexUInt8(cfgParam1->PhyAddress, "CfgParam1.PhyAddress"),
+        TraceLoggingHexUInt8(cfgParam1->MediaType, "CfgParam1.MediaType"),
+        TraceLoggingHexUInt16(cfgParam1->RxBufSize, "CfgParam1.RxBufSize"),
+        TraceLoggingHexUInt8Array(cfgParam1->LEMACAddress, 6, "CfgParam1.LEMACAddress"),
+        TraceLoggingHexUInt8(cfgParam1->DefaultSpeed, "CfgParam1.DefaultSpeed"),
+        TraceLoggingHexUInt8(cfgParam1->VFRSSSizeMax, "CfgParam1.VFRSSSizeMax"),
+        TraceLoggingHexUInt32(cfgParam2->NUMANodeMap, "CfgParam2.NUMANodeMap"),
+        TraceLoggingHexUInt8(cfgParam2->SpeedAbility, "CfgParam2.SpeedAbility"),
+        TraceLoggingHexUInt8(cfgParam2->VLANFilteringCapability, "CfgParam2.VLANFilteringCapability"),
+        TraceLoggingHexUInt8(cfgParam2->ExtSpeedAbility, "CfgParam2.ExtSpeedAbility"),
+        TraceLoggingHexUInt16(cfgParam2->UMVSpace, "CfgParam2.UMVSpace"),
+        TraceLoggingHexUInt16(cfgParam2->PFRSSSizeMaxShift, "CfgParam2.PFRSSSizeMaxShift"),
+        TraceLoggingHexUInt16(cfgParam2->TxSpareBufSizeDividedBy4k, "CfgParam2.TxSpareBufSizeDividedBy4k"),
+        TraceLoggingHexUInt16(cfgParam2->Reserved2, "CfgParam2.Reserved2"),
+        TraceLoggingHexUInt32(cfgParam2->Reserved3, "CfgParam2.Reserved3")
+    );
     cfg->TCCount = cfgParam1->TCCount;
     cfg->TQPDescNum = cfgParam1->TQPDescNum;
     cfg->PhyAddress = cfgParam1->PhyAddress;

@@ -23,7 +23,8 @@ static NTSTATUS GetResource(
     ULONG count = WdfCmResourceListGetCount(resourcesRaw);
     NT_ASSERT(count == WdfCmResourceListGetCount(resourcesTranslated));
 
-    int memoryResourceCount = 0;
+    ULONG memoryResourceCount = 0;
+    ULONG interruptResourceCount = 0;
 
     for (ULONG i = 0; i < count; i++) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDescriptor =
@@ -57,6 +58,8 @@ static NTSTATUS GetResource(
             }
 
             memoryResourceCount++;
+        } else if (rawDescriptor->Type == CmResourceTypeInterrupt) {
+            interruptResourceCount ++;
         }
     }
 
@@ -427,8 +430,9 @@ static NTSTATUS InitializeHardware(
 
     // hclge_configure
     {
-        A222Cfg cfg = { 0 };
-        status = GetCfgParam(adapter, &cfg);
+        // 这里只读A222Cfg到adapter结构体上，linux驱动里还做了很多处理这些值的东西
+        // 等我们用到再写
+        status = GetCfgParam(adapter, &adapter->Config);
         if (!NT_SUCCESS(status)) {
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
@@ -439,25 +443,36 @@ static NTSTATUS InitializeHardware(
         }
         TraceDebug(
             TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingHexUInt8FixedArray(cfg.MACAddress.Address, 6, "MACAddress"),
-            TraceLoggingHexUInt32(cfg.NUMANodeMap, "NUMANodeMap"),
-            TraceLoggingHexUInt32(cfg.VFRSSSizeMax, "VFRSSSizeMax"),
-            TraceLoggingHexUInt32(cfg.PFRSSSizeMax, "PFRSSSizeMax"),
-            TraceLoggingHexUInt32(cfg.TxSpareBufSize, "TxSpareBufSize"),
-            TraceLoggingHexUInt16(cfg.TQPDescNum, "TQPDescNum"),
-            TraceLoggingHexUInt16(cfg.RxBufSize, "RxBufSize"),
-            TraceLoggingHexUInt16(cfg.UMVSpace, "UMVSpace"),
-            TraceLoggingHexUInt16(cfg.SpeedAbility, "SpeedAbility"),
-            TraceLoggingHexUInt8(cfg.TCCount, "TCCount"),
-            TraceLoggingHexUInt8(cfg.PhyAddress, "PhyAddress"),
-            TraceLoggingHexUInt8(cfg.DefaultSpeed, "DefaultSpeed"),
-            TraceLoggingHexUInt8(cfg.MediaType, "MediaType"),
-            TraceLoggingHexUInt8(cfg.VLANFilteringCapability, "VLANFilteringCapability")
+            TraceLoggingHexUInt8FixedArray((const UINT8 * const)& adapter->Config.MACAddress.Address, 6, "MACAddress"),
+            TraceLoggingHexUInt32(adapter->Config.NUMANodeMap, "NUMANodeMap"),
+            TraceLoggingHexUInt32(adapter->Config.VFRSSSizeMax, "VFRSSSizeMax"),
+            TraceLoggingHexUInt32(adapter->Config.PFRSSSizeMax, "PFRSSSizeMax"),
+            TraceLoggingHexUInt32(adapter->Config.TxSpareBufSize, "TxSpareBufSize"),
+            TraceLoggingHexUInt16(adapter->Config.TQPDescNum, "TQPDescNum"),
+            TraceLoggingHexUInt16(adapter->Config.RxBufSize, "RxBufSize"),
+            TraceLoggingHexUInt16(adapter->Config.UMVSpace, "UMVSpace"),
+            TraceLoggingHexUInt16(adapter->Config.SpeedAbility, "SpeedAbility"),
+            TraceLoggingHexUInt8(adapter->Config.TCCount, "TCCount"),
+            TraceLoggingHexUInt8(adapter->Config.PhyAddress, "PhyAddress"),
+            TraceLoggingHexUInt8(adapter->Config.DefaultSpeed, "DefaultSpeed"),
+            TraceLoggingHexUInt8(adapter->Config.MediaType, "MediaType"),
+            TraceLoggingHexUInt8(adapter->Config.VLANFilteringCapability, "VLANFilteringCapability")
         );
+        adapter->CurrentAddress = adapter->Config.MACAddress;
     }
 
 
     playground(adapter);
+
+    status = AdapterStart(adapter);
+    if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to start adapter", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
 
     goto out;
 
