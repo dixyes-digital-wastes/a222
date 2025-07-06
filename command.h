@@ -59,7 +59,7 @@ typedef struct _A222PFResources
 typedef struct _A222CfgParam1
 {
     // 0 first desc 16 bytes
-    BYTE Reserved1;
+    BYTE VMDQVportNum; // not used in newer linux driver
     // 1
     BYTE TCCount; // traffic class
     // 2
@@ -96,9 +96,9 @@ typedef struct _A222CfgParam2
     // 24 4/16
     USHORT TxSpareBufSizeDividedBy4k : 12; // Needs * 4096
     // 26
-    USHORT Reserved2;
+    USHORT Reserved1;
     // 28
-    ULONG Reserved3;
+    ULONG Reserved2;
     // 32
 } A222CfgParam2;
 

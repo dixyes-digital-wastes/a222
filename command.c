@@ -319,7 +319,7 @@ NTSTATUS GetCfgParam(
     A222CfgParam2 *cfgParam2 = (A222CfgParam2*)&cmdDescs[1].data[2];
     TraceDebug(
         TraceLoggingPointer(adapter, "Adapter"),
-        TraceLoggingHexUInt8(cfgParam1->Reserved1, "CfgParam1.Reserved1"),
+        TraceLoggingHexUInt8(cfgParam1->VMDQVportNum, "CfgParam1.VMDQVportNum"),
         TraceLoggingHexUInt8(cfgParam1->TCCount, "CfgParam1.TCCount"),
         TraceLoggingHexUInt16(cfgParam1->TQPDescNum, "CfgParam1.TQPDescNum"),
         TraceLoggingHexUInt8(cfgParam1->PhyAddress, "CfgParam1.PhyAddress"),
@@ -335,8 +335,8 @@ NTSTATUS GetCfgParam(
         TraceLoggingHexUInt16(cfgParam2->UMVSpace, "CfgParam2.UMVSpace"),
         TraceLoggingHexUInt16(cfgParam2->PFRSSSizeMaxShift, "CfgParam2.PFRSSSizeMaxShift"),
         TraceLoggingHexUInt16(cfgParam2->TxSpareBufSizeDividedBy4k, "CfgParam2.TxSpareBufSizeDividedBy4k"),
-        TraceLoggingHexUInt16(cfgParam2->Reserved2, "CfgParam2.Reserved2"),
-        TraceLoggingHexUInt32(cfgParam2->Reserved3, "CfgParam2.Reserved3")
+        TraceLoggingHexUInt16(cfgParam2->Reserved1, "CfgParam2.Reserved2"),
+        TraceLoggingHexUInt32(cfgParam2->Reserved2, "CfgParam2.Reserved3")
     );
     cfg->TCCount = cfgParam1->TCCount;
     cfg->TQPDescNum = cfgParam1->TQPDescNum;
