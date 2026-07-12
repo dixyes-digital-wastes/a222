@@ -31,6 +31,8 @@
     <ClCompile Include="device.c" />
     <ClCompile Include="interrupt.c" />
     <ClCompile Include="power.c" />
+    <ClCompile Include="queue.c" />
+    <ClCompile Include="ring.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="adapter.h" />
@@ -40,6 +42,8 @@
     <ClInclude Include="interrupt.h" />
     <ClInclude Include="power.h" />
     <ClInclude Include="precomp.h" />
+    <ClInclude Include="queue.h" />
+    <ClInclude Include="ring.h" />
     <ClInclude Include="trace.h" />
   </ItemGroup>
   <ItemGroup>

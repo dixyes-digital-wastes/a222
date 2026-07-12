@@ -29,7 +29,6 @@ InitializeAdapterContext(
     return status;
 }
 
-
 _Use_decl_annotations_
 NTSTATUS
 EvtAdapterCreateTxQueue(

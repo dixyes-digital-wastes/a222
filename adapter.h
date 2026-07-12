@@ -1,6 +1,7 @@
 #pragma once
 
 #include "command.h"
+#include "ring.h"
 
 typedef struct _A222Capability
 {
@@ -43,19 +44,21 @@ typedef struct _A222_ADAPTER
     ULONG PktBufSize;
     ULONG TxBufSize;
     ULONG DvBufSize;
-    ULONG MacStatRegNum; // kinda of confusing, only 87 for V1
+    ULONG MacStatRegNum; // 这东西挺迷惑的，每种硬件REV只有一种可能性，V1 87 V2 105
     USHORT NICMSICount;
     USHORT ROCEMSICount;
     USHORT MSICount;
     USHORT TQPNum;
     BYTE MACId;
 
-    //// Handle to default Tx and Rx Queues
-    //NETPACKETQUEUE TxQueue;
-    //NETPACKETQUEUE RxQueues[];
+    // Handle to Tx and Rx Queues
+    A222TQP *TQPs;
+    NETPACKETQUEUE *TxQueues;
+    NETPACKETQUEUE *RxQueues;
 
-    //// Pointer to interrupt object
+    // interrupt
     A222_INTERRUPT *Interrupt;
+    ULONG InterruptCount;
 
     // configuration
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
@@ -153,10 +156,10 @@ typedef struct _A222_ADAPTER
 } A222_ADAPTER;
 
 #define A222WriteReg(adapter, offset, value) \
-    WRITE_REGISTER_ULONG((PULONG)((intptr_t)(adapter)->ConfRegBase + offset), (value))
+    WRITE_REGISTER_ULONG((PULONG)((uintptr_t)(adapter)->ConfRegBase + (offset)), (value))
 
 #define A222ReadReg(adapter, offset) \
-    READ_REGISTER_ULONG((PULONG)((intptr_t)(adapter)->ConfRegBase + offset))
+    READ_REGISTER_ULONG((PULONG)((uintptr_t)(adapter)->ConfRegBase + (offset)))
 
 NTSTATUS 
 InitializeAdapterContext(

@@ -38,7 +38,7 @@ NTSTATUS InitCommandQueue(
         }
 
         va = WdfCommonBufferGetAlignedVirtualAddress(buffer);
-        RtlZeroBytes(va, A222_CMQ_DESC_NUM * sizeof(A222CmdDesc));
+        RtlZeroMemory(va, A222_CMQ_DESC_NUM * sizeof(A222CmdDesc));
         pa = WdfCommonBufferGetAlignedLogicalAddress(buffer);
 
         A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_L, pa.LowPart);
@@ -363,5 +363,73 @@ NTSTATUS GetCfgParam(
 
 out:
     TraceExitResult(status);
+    return status;
+}
+
+NTSTATUS ResetTQPQueueSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN enabled
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt16(tqpId, "TQPId"),
+        TraceLoggingBoolean(enabled, "Enabled")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDesc = {
+        .opcode = A222_OPC_RESET_TQP_QUEUE,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR,
+    };
+    A222ResetTQPQueueCmd *resetCmd = (A222ResetTQPQueueCmd*)cmdDesc.data;
+    resetCmd->tqpId = tqpId;
+    resetCmd->resetReq = (enabled ? 1 : 0) << 0; // TODO: macros
+    TraceDebug(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt16(resetCmd->tqpId, "ResetTQPQueueCmd.TQPId"),
+        TraceLoggingHexUInt8(resetCmd->resetReq, "ResetTQPQueueCmd.ResetReq")
+    );
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+    TraceDebug(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt16(resetCmd->tqpId, "ResetTQPQueueCmd.TQPId"),
+        TraceLoggingHexUInt8(resetCmd->resetReq, "ResetTQPQueueCmd.ResetReq"),
+        TraceLoggingHexUInt8(resetCmd->readyToReset, "ResetTQPQueueCmd.ReadyToReset")
+    );
+    return status;
+}
+
+NTSTATUS SetTQPMapSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BYTE tqpVF,
+    _In_ USHORT tqpVid,
+    _In_ BOOLEAN isPF
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt16(tqpId, "TQPId"),
+        TraceLoggingHexUInt8(tqpVF, "TQPVirtualFunction"),
+        TraceLoggingUInt16(tqpVid, "TQPVirtualDeviceId"),
+        TraceLoggingBoolean(isPF, "IsPF")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    A222CmdDesc cmdDesc = {
+        .opcode = A222_OPC_SET_TQP_MAP,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR,
+    };
+    A222TQPMapCmd *mapCmd = (A222TQPMapCmd*)cmdDesc.data;
+    mapCmd->tqpId = tqpId;
+    mapCmd->tqpVF = tqpVF;
+    mapCmd->tqpFlag = A222_TQP_MAP_ENABLE;
+    mapCmd->tqpFlag |= isPF ? 0 : A222_TQP_MAP_TYPE_VF;
+    mapCmd->tqpVid = tqpVid;
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
     return status;
 }

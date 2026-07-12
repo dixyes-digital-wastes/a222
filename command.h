@@ -12,6 +12,38 @@ typedef struct _A222CmdDesc
     ULONG data[6];
 } A222CmdDesc;
 
+typedef struct _A222ResetTQPQueueCmd
+{
+    USHORT tqpId;
+    BYTE resetReq;
+    BYTE readyToReset;
+    BYTE rsv[20];
+} A222ResetTQPQueueCmd;
+
+typedef struct _A222TQPMapCmd
+{
+    USHORT tqpId;
+    BYTE tqpVF;
+    BYTE tqpFlag;
+#define A222_TQP_MAP_TYPE_VF (1 << 0)
+#define A222_TQP_MAP_ENABLE (1 << 1)
+    USHORT tqpVid;
+    BYTE rsv[18];
+} A222TQPMapCmd;
+
+typedef struct _A222MDIOCfgCmd
+{
+    BYTE ctrlBit;
+    BYTE phyId;
+    BYTE phyAddr;
+    BYTE rsv1;
+    USHORT reserve;
+    USHORT dataWrite;
+    USHORT dataRead;
+    USHORT status;
+    BYTE rsv2[12];
+} A222MDIOCfgCmd;
+
 typedef struct _A222CmdQueue
 {
     FAST_MUTEX lock;
@@ -156,4 +188,25 @@ NTSTATUS ClearHardwareResource(
 NTSTATUS GetCfgParam(
     _In_ A222_ADAPTER *adapter,
     _Out_ A222Cfg *cfg
+);
+
+NTSTATUS ResetTQPQueueSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN enabled
+);
+
+NTSTATUS SetTQPMapSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BYTE tqpVF,
+    _In_ USHORT tqpVid,
+    _In_ BOOLEAN isPF
+);
+
+NTSTATUS MDIOReadSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE phyId,
+    _In_ BYTE phyAddr,
+    _Out_ USHORT *data
 );

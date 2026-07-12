@@ -1,2 +1,82 @@
 #pragma once
 
+/*
+ * hns3_desc
+ * all integers are little-endian
+ */
+typedef struct _A222PacketDesc {
+    union {
+        uintptr_t addr;  // Address of the packet data
+        USHORT checksum;
+        struct {
+            ULONG ts_nsec;
+            ULONG ts_sec;
+        };
+    };
+    union {
+        struct {
+            USHORT vlanTag;
+            USHORT sendSize;
+            union {
+                /**
+                 * type CheckSum VLAN (TCP Segment Offload) Length
+                 */
+                ULONG typeCSVLANTSOLen;
+                struct {
+                    BYTE typeCSVLANTSO;
+                    BYTE l2Len;
+                    BYTE l3Len;
+                    BYTE l4Len;
+                };
+            };
+            USHORT outerVLANTag;
+            USHORT tv;
+            union {
+                ULONG olTypeVLANLenMSec;
+                struct {
+                    BYTE olTypeVLANMSec;
+                    BYTE ol2Len;
+                    BYTE ol3Len;
+                    BYTE ol4Len;
+                };
+            };
+			ULONG paylenOL4Checksum;
+			USHORT bdtp_fe_sc_vld_ra_ri; // ?
+			USHORT mssHWChecksum;
+        } tx;
+        
+        struct {
+            ULONG l234Info;
+            USHORT pktLen;
+            USHORT size;
+
+            ULONG rssHash;
+            USHORT fdId;
+            USHORT vlanTag;
+
+            union {
+                ULONG olInfo;
+                struct {
+                    USHORT o_dm_vlan_id_fb; // ?
+                    USHORT ot_vlan_tag; // ?
+                };
+            };
+
+            ULONG BDBaseInfo;
+        } rx;
+    };
+} A222PacketDesc;
+
+typedef struct _A222TQP {
+    A222PacketDesc *TxDesc;
+    PHYSICAL_ADDRESS TxDescAddr;
+    A222PacketDesc *RxDesc;
+    PHYSICAL_ADDRESS RxDescAddr;
+} A222TQP;
+
+typedef struct _A222_ADAPTER A222_ADAPTER;
+
+NTSTATUS
+AllocateTQPs(
+    _In_ A222_ADAPTER *adapter
+);

@@ -4,6 +4,8 @@
 #include "common.h"
 #include "device.h"
 #include "trace.h"
+#include "interrupt.h"
+#include "ring.h"
 #include "a222_magics.h"
 
 static NTSTATUS GetResource(
@@ -74,6 +76,18 @@ static NTSTATUS GetResource(
         goto out;
     }
 
+    // see hclge_init_msi
+    if (interruptResourceCount < 2) { // TODO: macros
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingInt32(interruptResourceCount, "InterruptResourceCount"),
+            TraceLoggingString("Invalid interrupt resource count", "Error")
+        );
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+    adapter->InterruptCount = (ULONG)interruptResourceCount;
+
 out:
     TraceExitResult(status);
     return status;
@@ -114,17 +128,90 @@ out:
     return status;
 }
 
-static void playground(A222_ADAPTER *adapter) {
+static NTSTATUS playground(A222_ADAPTER *adapter) {
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter")
     );
     NTSTATUS status = STATUS_SUCCESS;
 
+    // hns3_init_ring_hw
+    for (USHORT i = 0; i < adapter->TQPNum; i++) {
+        // we support pf only now
+        ResetTQPQueueSync(adapter, i, TRUE);
+        SetTQPMapSync(adapter, i, 0, i, FALSE);
+        A222TQP *tqp = &adapter->TQPs[i];
+        uintptr_t ioOffset;
+        // setup tqp register
+        if (i < A222_TQP_MAX_SIZE_DEV_V2) {
+            ioOffset = A222_TQP_REG_OFFSET + i * A222_TQP_REG_SIZE;
+        } else {
+            // donot support yet
+            status = STATUS_NOT_SUPPORTED;
+            goto out;
+            // this very confusing in linux kernel driver
+            // so we just donot support it
+            //ioOffset = A222_TQP_REG_OFFSET + A222_TQP_EXT_REG_OFFSET + (i - A222_TQP_MAX_SIZE_DEV_V2) * A222_TQP_REG_SIZE;
+        }
+
+        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BASEADDR_REG_L, tqp->RxDescAddr.LowPart);
+        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BASEADDR_REG_H, tqp->RxDescAddr.HighPart);
+        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BD_NUM_REG, adapter->Config.TQPDescNum / 8 - 1);
+        // this is matching CfgParam1 RxBufSize
+        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BD_LEN_REG, A222_BD_SIZE_2048_TYPE);
+        // A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_TAIL_REG, 0);
+        // A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_HEAD_REG, 0);
+
+        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BASEADDR_REG_L, tqp->TxDescAddr.LowPart);
+        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BASEADDR_REG_H, tqp->TxDescAddr.HighPart);
+        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BD_NUM_REG, adapter->Config.TQPDescNum / 8 - 1);
+        // A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_TAIL_REG, 0);
+        // A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_HEAD_REG, 0);
+
+        ULONG enabled = A222ReadReg(adapter, ioOffset + A222_RING_EN_REG);
+        A222WriteReg(adapter, ioOffset + A222_RING_EN_REG, enabled | (1 << 0)); // TODO: macros
+
+        LARGE_INTEGER delay;
+        delay.QuadPart = -10000 * 2000; // wait for 2s
+        KeDelayExecutionThread(
+            KernelMode,
+            FALSE,
+            &delay
+        );
+        ULONG head = A222ReadReg(adapter, ioOffset + A222_TQP_RX_RING_HEAD_REG);
+        ULONG tail = A222ReadReg(adapter, ioOffset + A222_TQP_RX_RING_TAIL_REG);
+
+        KeMemoryBarrier();
+        PMDL mdl = IoAllocateMdl(tqp->RxDesc, sizeof(A222PacketDesc) * adapter->Config.TQPDescNum, FALSE, FALSE, NULL);
+        KeFlushIoBuffers(mdl, TRUE, TRUE);
+        KeFlushIoBuffers(mdl, FALSE, TRUE);
+        IoFreeMdl(mdl);
+        for (ULONG c = head; c < tail; c++) {
+            A222PacketDesc *desc = &tqp->RxDesc[c];
+            KeMemoryBarrier();
+            TraceDebug(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingInt32(i, "tqp index"),
+                TraceLoggingInt32(c, "desc index"),
+                TraceLoggingPointer(desc, "Desc"),
+                TraceLoggingHexUInt64(desc->addr, "packet addr"),
+                TraceLoggingHexUInt32(desc->rx.l234Info, "l234Info"),
+                TraceLoggingHexUInt16(desc->rx.pktLen, "pktLen"),
+                TraceLoggingHexUInt16(desc->rx.size, "size"),
+                TraceLoggingHexUInt32(desc->rx.rssHash, "rssHash"),
+                TraceLoggingHexUInt16(desc->rx.fdId, "fdId"),
+                TraceLoggingHexUInt16(desc->rx.vlanTag, "vlanTag"),
+                TraceLoggingHexUInt32(desc->rx.olInfo, "olInfo"),
+                TraceLoggingHexUInt32(desc->rx.BDBaseInfo, "BDBaseInfo")
+            );
+        }
+    }
+    // todo: hns3_init_tx_ring_tc
+
     goto out;
 
 out:
     TraceExitResult(status);
-    return;
+    return status;
 }
 
 static NTSTATUS InitializeHardware(
@@ -371,6 +458,9 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt16(pfResources.ExtTQPNum, "ExtTQPNum")
         );
         adapter->TQPNum = pfResources.TQPNum + pfResources.ExtTQPNum;
+        if ((USHORT)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) < adapter->TQPNum) {
+            adapter->TQPNum = (USHORT)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        }
         adapter->PktBufSize = pfResources.BufSize << 7; // TODO: macro
         
         if (pfResources.TxBufSize) {
@@ -461,18 +551,38 @@ static NTSTATUS InitializeHardware(
         adapter->CurrentAddress = adapter->Config.MACAddress;
     }
 
+    // hclge_init_msi初始化中断的流程在GetResource实现了
 
-    playground(adapter);
+    // hclge_alloc_tqps
+    {
+        // 这里只准备一下tqp，启用在EvtAdapterCreateTxQueue EvtAdapterCreateRxQueue里
+        status = AllocateTQPs(adapter);
+        if (!NT_SUCCESS(status)) {
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingString("Failed to allocate TQPs", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            goto out;
+        }
+    }
 
-    status = AdapterStart(adapter);
+
+    status = playground(adapter);
     if (!NT_SUCCESS(status)) {
-        TraceError(
-            TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Failed to start adapter", "Error"),
-            TraceLoggingNTStatus(status, "Status")
-        );
+        // debug fail
         goto out;
     }
+
+    // status = AdapterStart(adapter);
+    // if (!NT_SUCCESS(status)) {
+    //     TraceError(
+    //         TraceLoggingPointer(adapter, "Adapter"),
+    //         TraceLoggingString("Failed to start adapter", "Error"),
+    //         TraceLoggingNTStatus(status, "Status")
+    //     );
+    //     goto out;
+    // }
 
     goto out;
 
