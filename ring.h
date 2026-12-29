@@ -72,6 +72,7 @@ typedef struct _A222PacketDesc {
 C_ASSERT(sizeof(A222PacketDesc) == 32);
 
 typedef struct _A222TQP {
+    KSPIN_LOCK Lock;
     A222PacketDesc *TxDesc;
     PHYSICAL_ADDRESS TxDescAddr;
     A222PacketDesc *RxDesc;

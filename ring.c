@@ -93,6 +93,7 @@ AllocateTQPs(
         SIZE_T txOffset = (SIZE_T)i * ringBytes;
         SIZE_T rxOffset = ((SIZE_T)i + (SIZE_T)adapter->TQPNum) * ringBytes;
 
+        KeInitializeSpinLock(&tqp->Lock);
         tqp->TxDesc = (A222PacketDesc *)((PUCHAR)va + txOffset);
         tqp->RxDesc = (A222PacketDesc *)((PUCHAR)va + rxOffset);
         tqp->TxDescAddr.QuadPart = pa.QuadPart + (LONGLONG)txOffset;

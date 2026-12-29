@@ -56,7 +56,7 @@ NTSTATUS InitCommandQueue(
         A222WriteReg(adapter, A222_CSQ_TAIL_REG, 0);
         A222WriteReg(adapter, A222_CSQ_HEAD_REG, 0);
 
-        ExInitializeFastMutex(&adapter->CSQ.lock);
+        KeInitializeSpinLock(&adapter->CSQ.lock);
         adapter->CSQ.queue = (A222CmdDesc *)va;
         adapter->CSQ.nextToUse = 0;
         adapter->CSQ.usTimeout = 1000; // 1ms
@@ -77,8 +77,9 @@ VOID StopCommandQueue(
     );
 
     BOOLEAN lockHeld = (adapter->CSQ.queue != NULL) ? TRUE : FALSE;
+    KIRQL oldIrql = PASSIVE_LEVEL;
     if (lockHeld) {
-        ExAcquireFastMutex(&adapter->CSQ.lock);
+        KeAcquireSpinLock(&adapter->CSQ.lock, &oldIrql);
     }
 
     if (adapter->ConfRegBase != NULL) {
@@ -94,7 +95,7 @@ VOID StopCommandQueue(
     adapter->CSQ.nextToUse = 0;
 
     if (lockHeld) {
-        ExReleaseFastMutex(&adapter->CSQ.lock);
+        KeReleaseSpinLock(&adapter->CSQ.lock, oldIrql);
     }
 
     TraceExitResult(STATUS_SUCCESS);
@@ -119,11 +120,12 @@ NTSTATUS ExecuteCommandsSyncEx(
     );
 
     NTSTATUS status = STATUS_SUCCESS;
+    KIRQL oldIrql;
     if (outFwRet != NULL) {
         *outFwRet = 0;
     }
 
-    ExAcquireFastMutex(&cmdQueue->lock);
+    KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
 
     if (cmdQueue->queue == NULL) {
         status = STATUS_INVALID_DEVICE_STATE;
@@ -162,35 +164,22 @@ NTSTATUS ExecuteCommandsSyncEx(
     );
     cmdQueue->nextToUse = newNextToUse;
 
-    // 等命令执行完毕
+    // Poll until IMP firmware finishes the command (safe at <= DISPATCH_LEVEL).
     BOOLEAN commandDone = FALSE;
-    ULONG spinLimit = (usTimeout < 500) ? (ULONG)usTimeout : 500UL;
     ULONG elapsedUs = 0;
+    ULONG maxWaitUs = (ULONG)usTimeout;
 
-    for (ULONG i = 0; i < spinLimit; i++) {
-        // 头==尾，说明命令执行完毕
+    while (elapsedUs < maxWaitUs) {
         if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
             commandDone = TRUE;
             break;
         }
-        KeStallExecutionProcessor(1);
-        elapsedUs++;
+        ULONG stepUs = (elapsedUs < 100u) ? 1u : 5u;
+        KeStallExecutionProcessor(stepUs);
+        elapsedUs += stepUs;
     }
     if (!commandDone && A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
         commandDone = TRUE;
-    }
-
-    if (!commandDone && elapsedUs < (ULONG)usTimeout) {
-        LARGE_INTEGER delayInterval;
-        delayInterval.QuadPart = -10000LL; // 1ms, relative
-        while (elapsedUs < (ULONG)usTimeout) {
-            KeDelayExecutionThread(KernelMode, FALSE, &delayInterval);
-            elapsedUs += 1000;
-            if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
-                commandDone = TRUE;
-                break;
-            }
-        }
     }
 
     if (!commandDone) {
@@ -268,7 +257,7 @@ NTSTATUS ExecuteCommandsSyncEx(
     }
 
 out:
-    ExReleaseFastMutex(&cmdQueue->lock);
+    KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
     TraceExitResult(status);
     return status;
 }

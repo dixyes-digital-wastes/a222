@@ -46,7 +46,7 @@ typedef struct _A222MDIOCfgCmd
 
 typedef struct _A222CmdQueue
 {
-    FAST_MUTEX lock;
+    KSPIN_LOCK lock;
     A222CmdDesc *queue;
     USHORT nextToUse;
     USHORT usTimeout; // default timeout in microseconds
@@ -163,7 +163,7 @@ VOID StopCommandQueue(
 );
 
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS ExecuteCommandsSyncEx(
     _In_ A222_ADAPTER *adapter,
     _Inout_ A222CmdQueue *cmdQueue,
@@ -175,7 +175,7 @@ NTSTATUS ExecuteCommandsSyncEx(
 );
 
 _IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
+_IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER *adapter,
     _Inout_ A222CmdQueue *cmdQueue,
