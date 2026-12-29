@@ -29,16 +29,20 @@
     <ClCompile Include="adapter.c" />
     <ClCompile Include="command.c" />
     <ClCompile Include="device.c" />
+    <ClCompile Include="hw_init.c" />
     <ClCompile Include="interrupt.c" />
     <ClCompile Include="power.c" />
     <ClCompile Include="queue.c" />
     <ClCompile Include="ring.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="a222_magics.h" />
     <ClInclude Include="adapter.h" />
     <ClInclude Include="command.h" />
     <ClInclude Include="device.h" />
     <ClInclude Include="driver.h" />
+    <ClInclude Include="hns3_proto.h" />
+    <ClInclude Include="hw_init.h" />
     <ClInclude Include="interrupt.h" />
     <ClInclude Include="power.h" />
     <ClInclude Include="precomp.h" />

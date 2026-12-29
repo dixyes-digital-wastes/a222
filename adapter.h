@@ -1,5 +1,6 @@
 #pragma once
 
+#include "a222_magics.h"
 #include "command.h"
 #include "ring.h"
 
@@ -11,17 +12,9 @@ typedef struct _A222Capability
     UINT64 Reserved : 61;
 } A222Capability;
 
-// typedef struct _A222DevSpec 
-// {
-//     ULONG MACEntryNumber;
-//     ULONG MngEntryNumber;
-//     ULONG MaxTMRate;
-//     USHORT RSSIndirectionTableSize;
-//     USHORT RSSKeySize;
-
-// } A222DevSpec;
-
 typedef struct _A222_INTERRUPT A222_INTERRUPT;
+typedef struct _A222_TX_QUEUE A222_TX_QUEUE;
+typedef struct _A222_RX_QUEUE A222_RX_QUEUE;
 
 typedef struct _A222_ADAPTER
 {
@@ -29,6 +22,7 @@ typedef struct _A222_ADAPTER
     NETADAPTER NetAdapter;
     WDFDEVICE WdfDevice;
     WDFDMAENABLER DmaEnabler;
+    WDFTIMER LinkTimer;
 
     // main configuration register base address
     PVOID volatile ConfRegBase;
@@ -44,115 +38,32 @@ typedef struct _A222_ADAPTER
     ULONG PktBufSize;
     ULONG TxBufSize;
     ULONG DvBufSize;
-    ULONG MacStatRegNum; // 这东西挺迷惑的，每种硬件REV只有一种可能性，V1 87 V2 105
+    ULONG MacStatRegNum;
     USHORT NICMSICount;
     USHORT ROCEMSICount;
     USHORT MSICount;
     USHORT TQPNum;
     BYTE MACId;
+    BOOLEAN DcbSupported;
+    BOOLEAN SupportSfpQuery;
+    BOOLEAN LinkUp;
+    BOOLEAN MacEnabled;
+    ULONG CurrentSpeedMbps;
 
     // Handle to Tx and Rx Queues
     A222TQP *TQPs;
-    NETPACKETQUEUE *TxQueues;
-    NETPACKETQUEUE *RxQueues;
+    KSPIN_LOCK RingStateLock;
+    A222_TX_QUEUE *TxQueue0;
+    A222_RX_QUEUE *RxQueue0;
 
-    // interrupt
-    A222_INTERRUPT *Interrupt;
+    // interrupts (index 0 = misc vector, index 1..N = data vectors)
+    A222_INTERRUPT *Interrupts[A222_MAX_INTERRUPTS];
+    ULONG ActiveInterruptCount;
     ULONG InterruptCount;
 
     // configuration
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
     BOOLEAN OverrideAddress;
-
-    //ULONG NumTcb;             // Total number of TCBs
-
-    //// spin locks
-    //WDFSPINLOCK Lock;
-
-    //// Packet Filter and look ahead size.
-    //NET_PACKET_FILTER_FLAGS PacketFilter;
-    //USHORT LinkSpeed;
-    //NET_IF_MEDIA_DUPLEX_STATE DuplexMode;
-
-    //// multicast list
-    //UINT MCAddressCount;
-    //NET_ADAPTER_LINK_LAYER_ADDRESS MCList[RT_MAX_MCAST_LIST];
-
-    //// Packet counts
-    //ULONG64 InUcastOctets;
-    //ULONG64 InMulticastOctets;
-    //ULONG64 InBroadcastOctets;
-    //ULONG64 OutUCastPkts;
-    //ULONG64 OutMulticastPkts;
-    //ULONG64 OutBroadcastPkts;
-    //ULONG64 OutUCastOctets;
-    //ULONG64 OutMulticastOctets;
-    //ULONG64 OutBroadcastOctets;
-
-    //ULONG64 TotalTxErr;
-    //ULONG   TotalRxErr;
-
-    //ULONG64 HwTotalRxMatchPhy;
-    //ULONG64 HwTotalRxBroadcast;
-    //ULONG64 HwTotalRxMulticast;
-
-    //// Count of transmit errors
-    //ULONG TxAbortExcessCollisions;
-    //ULONG TxDmaUnderrun;
-    //ULONG TxOneRetry;
-    //ULONG TxMoreThanOneRetry;
-
-    //// Count of receive errors
-    //ULONG RcvResourceErrors;
-
-    //RT_MAC* volatile CSRAddress;
-
-    //// user "*SpeedDuplex"  setting
-    //RT_SPEED_DUPLEX_MODE SpeedDuplex;
-
-    //WDFCOMMONBUFFER HwTallyMemAlloc;
-    //PHYSICAL_ADDRESS TallyPhy;
-    //RT_TALLY* GTally;
-
-    //RT_CHIP_TYPE ChipType;
-
-    //bool LinkAutoNeg;
-
-    //USHORT ReceiveBuffers;
-    //USHORT TransmitBuffers;
-
-    //BOOLEAN IpHwChkSum;
-    //BOOLEAN TcpHwChkSum;
-    //BOOLEAN UdpHwChkSum;
-
-    //ULONG ChksumErrRxIpv4Cnt;
-    //ULONG ChksumErrRxTcpIpv6Cnt;
-    //ULONG ChksumErrRxTcpIpv4Cnt;
-    //ULONG ChksumErrRxUdpIpv6Cnt;
-    //ULONG ChksumErrRxUdpIpv4Cnt;
-
-    //// Tracks *WakeOnLan Keyword
-    //bool WakeOnMagicPacketEnabled;
-
-    //// Hardware capability, managed by INF keyword
-    //RT_IM_MODE InterruptModerationMode;
-    //// Moderation Degree, managed by INF keyword
-    //RT_IM_LEVEL InterruptModerationLevel;
-    //// Runtime disablement, controlled by OID
-    //bool InterruptModerationDisabled;
-
-    //// basic detection of concurrent EEPROM use
-    //bool EEPROMSupported;
-    //bool EEPROMInUse;
-
-    //// ReceiveScaling
-    //UINT32 RssIndirectionTable[RT_INDIRECTION_TABLE_SIZE];
-
-    //RT_FLOW_CONTROL FlowControl;
-
-    //RT_LSO_OFFLOAD LSOv4;
-    //RT_LSO_OFFLOAD LSOv6;
-    //bool RssEnabled;
 } A222_ADAPTER;
 
 #define A222WriteReg(adapter, offset, value) \

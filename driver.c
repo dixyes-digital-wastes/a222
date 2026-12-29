@@ -137,20 +137,8 @@ static NTSTATUS EvtDriverDeviceAdd(
     // 我也不知道该多少
     WdfDeviceSetAlignmentRequirement(wdfDevice, FILE_256_BYTE_ALIGNMENT);
 
-    // 不知道对不对
-    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS idleSettings;
-    WDF_DEVICE_POWER_POLICY_IDLE_SETTINGS_INIT(&idleSettings, IdleCannotWakeFromS0);
-    idleSettings.UserControlOfIdleSettings = IdleAllowUserControl;
-
-    status = WdfDeviceAssignS0IdleSettings(wdfDevice, &idleSettings);
-    if (!NT_SUCCESS(status)) {
-        TraceError(
-            TraceLoggingPointer(wdfDevice, "WdfDevice"),
-            TraceLoggingString("Failed to assign S0 idle settings", "Error"),
-            TraceLoggingNTStatus(status, "Status")
-        );
-        goto out;
-    }
+    // S0 idle / D3hot power management is deferred until full D0Entry/D0Exit
+    // hardware save-restore is implemented, so BAR2 MMIO and LinkTimer always run in D0.
 
     // if_re里注释掉了，不知道为啥
     // WDF_DEVICE_POWER_POLICY_WAKE_SETTINGS wakeSettings;
@@ -210,16 +198,6 @@ static NTSTATUS EvtDriverDeviceAdd(
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingString("Failed to initialize adapter context", "Error"),
-            TraceLoggingNTStatus(status, "Status")
-        );
-        goto out;
-    }
-
-    status = CreateInterrupt(adapter);
-    if (!NT_SUCCESS(status)) {
-        TraceError(
-            TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Failed to create interrupt", "Error"),
             TraceLoggingNTStatus(status, "Status")
         );
         goto out;

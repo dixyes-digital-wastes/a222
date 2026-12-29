@@ -5,6 +5,7 @@
 #include "device.h"
 #include "trace.h"
 #include "interrupt.h"
+#include "hw_init.h"
 #include "ring.h"
 #include "a222_magics.h"
 
@@ -38,12 +39,12 @@ static NTSTATUS GetResource(
 
             // HNS3的BAR2也就是第二个，index为1的memory resource是配置寄存器空间
             if (memoryResourceCount == 1) {
-                adapter->ConfRegBase = MmMapIoSpaceEx(
-                    translatedDescriptor->u.Memory.Start,
-                    translatedDescriptor->u.Memory.Length,
-                    PAGE_READWRITE | PAGE_NOCACHE
-                );
                 if (translatedDescriptor->u.Memory.Length != A222_CONF_REG_SIZE) {
+                    A222LogError(
+                        "Invalid BAR2 length: 0x%lx (expected 0x%x)\n",
+                        translatedDescriptor->u.Memory.Length,
+                        A222_CONF_REG_SIZE
+                    );
                     TraceError(
                         TraceLoggingString("Invalid configuration register size", "Error"),
                         TraceLoggingPointer(adapter, "Adapter"),
@@ -52,6 +53,26 @@ static NTSTATUS GetResource(
                         TraceLoggingHexUInt64(translatedDescriptor->u.Memory.Length, "Length")
                     );
                     status = STATUS_INFO_LENGTH_MISMATCH;
+                    goto out;
+                }
+                adapter->ConfRegBase = MmMapIoSpaceEx(
+                    translatedDescriptor->u.Memory.Start,
+                    translatedDescriptor->u.Memory.Length,
+                    PAGE_READWRITE | PAGE_NOCACHE
+                );
+                if (adapter->ConfRegBase == NULL) {
+                    A222LogError(
+                        "MmMapIoSpaceEx failed for BAR2 PA=0x%llx len=0x%lx\n",
+                        (unsigned long long)translatedDescriptor->u.Memory.Start.QuadPart,
+                        translatedDescriptor->u.Memory.Length
+                    );
+                    TraceError(
+                        TraceLoggingString("Failed to map configuration register space", "Error"),
+                        TraceLoggingPointer(adapter, "Adapter"),
+                        TraceLoggingHexUInt64(translatedDescriptor->u.Memory.Start.QuadPart, "Start"),
+                        TraceLoggingHexUInt64(translatedDescriptor->u.Memory.Length, "Length")
+                    );
+                    status = STATUS_INSUFFICIENT_RESOURCES;
                     goto out;
                 }
                 TraceDebug(
@@ -66,6 +87,7 @@ static NTSTATUS GetResource(
     }
 
     if (memoryResourceCount != 2) {
+        A222LogError("Invalid memory resource count: %lu (expected 2)\n", memoryResourceCount);
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingInt32(memoryResourceCount, "MemoryResourceCount"),
@@ -77,7 +99,12 @@ static NTSTATUS GetResource(
     }
 
     // see hclge_init_msi
-    if (interruptResourceCount < 2) { // TODO: macros
+    if (interruptResourceCount < A222_MIN_VECTOR_NUM) {
+        A222LogError(
+            "Invalid interrupt resource count: %lu (need >= %u)\n",
+            interruptResourceCount,
+            A222_MIN_VECTOR_NUM
+        );
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingInt32(interruptResourceCount, "InterruptResourceCount"),
@@ -86,7 +113,12 @@ static NTSTATUS GetResource(
         status = STATUS_INSUFFICIENT_RESOURCES;
         goto out;
     }
-    adapter->InterruptCount = (ULONG)interruptResourceCount;
+    adapter->InterruptCount = interruptResourceCount;
+    A222LogInfo(
+        "Resources: ConfRegBase=%p InterruptCount=%lu\n",
+        adapter->ConfRegBase,
+        adapter->InterruptCount
+    );
 
 out:
     TraceExitResult(status);
@@ -128,92 +160,6 @@ out:
     return status;
 }
 
-static NTSTATUS playground(A222_ADAPTER *adapter) {
-    TraceEntry(
-        TraceLoggingPointer(adapter, "Adapter")
-    );
-    NTSTATUS status = STATUS_SUCCESS;
-
-    // hns3_init_ring_hw
-    for (USHORT i = 0; i < adapter->TQPNum; i++) {
-        // we support pf only now
-        ResetTQPQueueSync(adapter, i, TRUE);
-        SetTQPMapSync(adapter, i, 0, i, FALSE);
-        A222TQP *tqp = &adapter->TQPs[i];
-        uintptr_t ioOffset;
-        // setup tqp register
-        if (i < A222_TQP_MAX_SIZE_DEV_V2) {
-            ioOffset = A222_TQP_REG_OFFSET + i * A222_TQP_REG_SIZE;
-        } else {
-            // donot support yet
-            status = STATUS_NOT_SUPPORTED;
-            goto out;
-            // this very confusing in linux kernel driver
-            // so we just donot support it
-            //ioOffset = A222_TQP_REG_OFFSET + A222_TQP_EXT_REG_OFFSET + (i - A222_TQP_MAX_SIZE_DEV_V2) * A222_TQP_REG_SIZE;
-        }
-
-        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BASEADDR_REG_L, tqp->RxDescAddr.LowPart);
-        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BASEADDR_REG_H, tqp->RxDescAddr.HighPart);
-        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BD_NUM_REG, adapter->Config.TQPDescNum / 8 - 1);
-        // this is matching CfgParam1 RxBufSize
-        A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_BD_LEN_REG, A222_BD_SIZE_2048_TYPE);
-        // A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_TAIL_REG, 0);
-        // A222WriteReg(adapter, ioOffset + A222_TQP_RX_RING_HEAD_REG, 0);
-
-        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BASEADDR_REG_L, tqp->TxDescAddr.LowPart);
-        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BASEADDR_REG_H, tqp->TxDescAddr.HighPart);
-        A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_BD_NUM_REG, adapter->Config.TQPDescNum / 8 - 1);
-        // A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_TAIL_REG, 0);
-        // A222WriteReg(adapter, ioOffset + A222_TQP_TX_RING_HEAD_REG, 0);
-
-        ULONG enabled = A222ReadReg(adapter, ioOffset + A222_RING_EN_REG);
-        A222WriteReg(adapter, ioOffset + A222_RING_EN_REG, enabled | (1 << 0)); // TODO: macros
-
-        LARGE_INTEGER delay;
-        delay.QuadPart = -10000 * 2000; // wait for 2s
-        KeDelayExecutionThread(
-            KernelMode,
-            FALSE,
-            &delay
-        );
-        ULONG head = A222ReadReg(adapter, ioOffset + A222_TQP_RX_RING_HEAD_REG);
-        ULONG tail = A222ReadReg(adapter, ioOffset + A222_TQP_RX_RING_TAIL_REG);
-
-        KeMemoryBarrier();
-        PMDL mdl = IoAllocateMdl(tqp->RxDesc, sizeof(A222PacketDesc) * adapter->Config.TQPDescNum, FALSE, FALSE, NULL);
-        KeFlushIoBuffers(mdl, TRUE, TRUE);
-        KeFlushIoBuffers(mdl, FALSE, TRUE);
-        IoFreeMdl(mdl);
-        for (ULONG c = head; c < tail; c++) {
-            A222PacketDesc *desc = &tqp->RxDesc[c];
-            KeMemoryBarrier();
-            TraceDebug(
-                TraceLoggingPointer(adapter, "Adapter"),
-                TraceLoggingInt32(i, "tqp index"),
-                TraceLoggingInt32(c, "desc index"),
-                TraceLoggingPointer(desc, "Desc"),
-                TraceLoggingHexUInt64(desc->addr, "packet addr"),
-                TraceLoggingHexUInt32(desc->rx.l234Info, "l234Info"),
-                TraceLoggingHexUInt16(desc->rx.pktLen, "pktLen"),
-                TraceLoggingHexUInt16(desc->rx.size, "size"),
-                TraceLoggingHexUInt32(desc->rx.rssHash, "rssHash"),
-                TraceLoggingHexUInt16(desc->rx.fdId, "fdId"),
-                TraceLoggingHexUInt16(desc->rx.vlanTag, "vlanTag"),
-                TraceLoggingHexUInt32(desc->rx.olInfo, "olInfo"),
-                TraceLoggingHexUInt32(desc->rx.BDBaseInfo, "BDBaseInfo")
-            );
-        }
-    }
-    // todo: hns3_init_tx_ring_tc
-
-    goto out;
-
-out:
-    TraceExitResult(status);
-    return status;
-}
-
 static NTSTATUS InitializeHardware(
     _In_ A222_ADAPTER *adapter,
     _In_ WDFCMRESLIST resourcesRaw,
@@ -244,6 +190,7 @@ static NTSTATUS InitializeHardware(
             NULL
         );
         if (!NT_SUCCESS(status)) {
+            A222LogError("WdfFdoQueryForInterface failed: 0x%08lx\n", status);
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
                 TraceLoggingString("Failed to query bus interface", "Error"),
@@ -258,15 +205,26 @@ static NTSTATUS InitializeHardware(
             0, // offset
             sizeof(pciHeader) // length
         );
+        if (busInterface.InterfaceDereference != NULL) {
+            busInterface.InterfaceDereference(busInterface.Context);
+        }
         if (read != sizeof(pciHeader)) {
+            status = STATUS_INVALID_PARAMETER;
+            A222LogError("GetBusData read %lu bytes (expected %llu)\n", read, (unsigned long long)sizeof(pciHeader));
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
                 TraceLoggingString("Failed to read PCI config space", "Error"),
+                TraceLoggingUInt32(read, "BytesRead"),
                 TraceLoggingNTStatus(status, "Status")
             );
-            status = STATUS_INVALID_PARAMETER;
             goto out;
         }
+        A222LogInfo(
+            "PCI device: VID=0x%04x DID=0x%04x Rev=0x%02x\n",
+            pciHeader.VendorID,
+            pciHeader.DeviceID,
+            pciHeader.RevisionID
+        );
         TraceDebug(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingHexUInt16(pciHeader.VendorID, "VendorID"),
@@ -289,12 +247,14 @@ static NTSTATUS InitializeHardware(
         }
         switch (pciHeader.DeviceID) {
             case A222_PCI_DEVICE_ID_GE:
+                adapter->DcbSupported = FALSE;
                 break;
             case A222_PCI_DEVICE_ID_25GE_RDMA_MACSEC:
                 adapter->Capabilities.MACSecSupport = 1;
                 // fallthrough
             case A222_PCI_DEVICE_ID_25GE_RDMA:
                 adapter->Capabilities.RoCESupport = 1;
+                adapter->DcbSupported = TRUE;
                 // fallthrough
             case A222_PCI_DEVICE_ID_25GE:
                 adapter->Capabilities.E25G = 1;
@@ -318,6 +278,17 @@ static NTSTATUS InitializeHardware(
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingString("Failed to get resources", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
+    status = A222CreateInterrupts(adapter, resourcesRaw, resourcesTranslated);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222CreateInterrupts failed: 0x%08lx\n", status);
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to create MSI-X interrupts", "Error"),
             TraceLoggingNTStatus(status, "Status")
         );
         goto out;
@@ -367,12 +338,19 @@ static NTSTATUS InitializeHardware(
         adapter->FirmwareVersion = firmwareVersion.FirmwareVersion;
         adapter->HardwareRevision = firmwareVersion.HardwareVersion << 8 |
             pciRevision;
+        A222LogInfo(
+            "FW=0x%08lx HWRev=0x%02lx APICap=0x%08lx\n",
+            adapter->FirmwareVersion,
+            adapter->HardwareRevision,
+            firmwareVersion.APICapabilities
+        );
         if (
             // V1 疑似没存在过？
             // adapter->HardwareRevision != A222_HARDWARE_REV1 &&
             adapter->HardwareRevision != A222_HARDWARE_REV2 &&
             adapter->HardwareRevision != A222_HARDWARE_REV3
         ) {
+            A222LogError("Unsupported hardware revision: 0x%02lx\n", adapter->HardwareRevision);
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
                 TraceLoggingString("Invalid hardware revision", "Error"),
@@ -457,9 +435,10 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt16(pfResources.DvBufSize, "DvBufSize"),
             TraceLoggingHexUInt16(pfResources.ExtTQPNum, "ExtTQPNum")
         );
-        adapter->TQPNum = pfResources.TQPNum + pfResources.ExtTQPNum;
-        if ((USHORT)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS) < adapter->TQPNum) {
-            adapter->TQPNum = (USHORT)KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        adapter->TQPNum = (USHORT)(pfResources.TQPNum + pfResources.ExtTQPNum);
+        ULONG activeProcs = KeQueryActiveProcessorCountEx(ALL_PROCESSOR_GROUPS);
+        if (activeProcs > 0 && activeProcs < (ULONG)adapter->TQPNum) {
+            adapter->TQPNum = (USHORT)activeProcs;
         }
         adapter->PktBufSize = pfResources.BufSize << 7; // TODO: macro
         
@@ -479,6 +458,7 @@ static NTSTATUS InitializeHardware(
 
         adapter->NICMSICount = pfResources.MSIXCapLocalIDNumberNIC;
         if (adapter->NICMSICount < A222_MIN_VECTOR_NUM) {
+            A222LogError("Insufficient NIC MSIX count: %u\n", adapter->NICMSICount);
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
                 TraceLoggingString("Invalid NIC MSIX count", "Error"),
@@ -490,10 +470,21 @@ static NTSTATUS InitializeHardware(
 
         if (adapter->Capabilities.RoCESupport) {
             adapter->ROCEMSICount = pfResources.PFInteruptVectorNumberROCE;
-            adapter->MSICount = adapter->NICMSICount + adapter->ROCEMSICount;
+            adapter->MSICount = (USHORT)(adapter->NICMSICount + adapter->ROCEMSICount);
         } else {
             adapter->MSICount = adapter->NICMSICount;
         }
+        A222LogInfo(
+            "PF resources: TQPNum=%u (hw=%u+%u) NICMSI=%u TotalMSI=%u PktBuf=%lu TxBuf=%lu DvBuf=%lu\n",
+            adapter->TQPNum,
+            pfResources.TQPNum,
+            pfResources.ExtTQPNum,
+            adapter->NICMSICount,
+            adapter->MSICount,
+            adapter->PktBufSize,
+            adapter->TxBufSize,
+            adapter->DvBufSize
+        );
     }
 
     // hclge_query_dev_specs
@@ -549,6 +540,20 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt8(adapter->Config.VLANFilteringCapability, "VLANFilteringCapability")
         );
         adapter->CurrentAddress = adapter->Config.MACAddress;
+        A222LogInfo(
+            "Config: MAC=%02x:%02x:%02x:%02x:%02x:%02x Media=%u SpeedAbility=0x%04x TQPNum=%u TQPDesc=%u RxBuf=%u\n",
+            adapter->Config.MACAddress.Address[0],
+            adapter->Config.MACAddress.Address[1],
+            adapter->Config.MACAddress.Address[2],
+            adapter->Config.MACAddress.Address[3],
+            adapter->Config.MACAddress.Address[4],
+            adapter->Config.MACAddress.Address[5],
+            adapter->Config.MediaType,
+            adapter->Config.SpeedAbility,
+            adapter->TQPNum,
+            adapter->Config.TQPDescNum,
+            adapter->Config.RxBufSize
+        );
     }
 
     // hclge_init_msi初始化中断的流程在GetResource实现了
@@ -558,6 +563,7 @@ static NTSTATUS InitializeHardware(
         // 这里只准备一下tqp，启用在EvtAdapterCreateTxQueue EvtAdapterCreateRxQueue里
         status = AllocateTQPs(adapter);
         if (!NT_SUCCESS(status)) {
+            A222LogError("AllocateTQPs failed: 0x%08lx\n", status);
             TraceError(
                 TraceLoggingPointer(adapter, "Adapter"),
                 TraceLoggingString("Failed to allocate TQPs", "Error"),
@@ -567,22 +573,35 @@ static NTSTATUS InitializeHardware(
         }
     }
 
-
-    status = playground(adapter);
+    status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
-        // debug fail
+        A222LogError("A222InitHardwarePf failed: 0x%08lx\n", status);
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to initialize PF hardware", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
         goto out;
     }
 
-    // status = AdapterStart(adapter);
-    // if (!NT_SUCCESS(status)) {
-    //     TraceError(
-    //         TraceLoggingPointer(adapter, "Adapter"),
-    //         TraceLoggingString("Failed to start adapter", "Error"),
-    //         TraceLoggingNTStatus(status, "Status")
-    //     );
-    //     goto out;
-    // }
+    A222EnableMiscVector(adapter, TRUE);
+
+    status = AdapterStart(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("AdapterStart failed: 0x%08lx\n", status);
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Failed to start adapter", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
+    status = A222StartLinkMonitor(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222StartLinkMonitor failed: 0x%08lx\n", status);
+        goto out;
+    }
 
     goto out;
 
@@ -597,9 +616,6 @@ NTSTATUS EvtDevicePrepareHardware(
    _In_ WDFCMRESLIST resourcesRaw,
    _In_ WDFCMRESLIST resourcesTranslated
 ) {
-    UNREFERENCED_PARAMETER(resourcesRaw);
-    UNREFERENCED_PARAMETER(resourcesTranslated);
-
     A222_ADAPTER *adapter = A222GetDeviceContext(device)->Adapter;
 
     TraceEntry(
@@ -621,10 +637,18 @@ out:
 static NTSTATUS ReleaseHardware(
     _In_ A222_ADAPTER *adapter
 ) {
-    UNREFERENCED_PARAMETER(adapter);
-
     NTSTATUS status = STATUS_SUCCESS;
 
+    A222StopLinkMonitor(adapter);
+    A222DisableAllVectors(adapter);
+    KeFlushQueuedDpcs();
+
+    if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
+        (VOID)A222SetMacMode(adapter, FALSE);
+        StopCommandQueue(adapter);
+    } else if (adapter->ConfRegBase != NULL) {
+        StopCommandQueue(adapter);
+    }
     if (adapter->DmaEnabler != NULL) {
         WdfObjectDelete(adapter->DmaEnabler);
         adapter->DmaEnabler = NULL;
