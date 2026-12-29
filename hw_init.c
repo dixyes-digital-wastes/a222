@@ -12,7 +12,6 @@
 #define A222_TC_NUM_ONE_DESC 4u
 #define A222_RSS_INDIR_TBL_CHUNKS 32u
 #define A222_RSS_ENTRIES_PER_CHUNK 16u
-#define A222_RSS_KEY_SIZE 40u
 #define A222_RSS_KEY_CHUNK_SIZE 16u
 #define A222_ETH_P_8021Q 0x8100u
 
@@ -297,6 +296,19 @@ typedef struct _A222RssGenericCfgCmd
     BYTE hashKey[A222_RSS_KEY_CHUNK_SIZE];
 } A222RssGenericCfgCmd;
 
+typedef struct _A222RssInputTupleCmd
+{
+    BYTE ipv4TcpEn;
+    BYTE ipv4UdpEn;
+    BYTE ipv4SctpEn;
+    BYTE ipv4FragmentEn;
+    BYTE ipv6TcpEn;
+    BYTE ipv6UdpEn;
+    BYTE ipv6SctpEn;
+    BYTE ipv6FragmentEn;
+    BYTE rsv[16];
+} A222RssInputTupleCmd;
+
 typedef struct _A222RssTcModeCmd
 {
     USHORT rssTcMode[A222_MAX_TC_NUM];
@@ -372,10 +384,13 @@ C_ASSERT(sizeof(A222PfcEnCmd) == 24);
 C_ASSERT(sizeof(A222BpToQsMapCmd) == 24);
 C_ASSERT(sizeof(A222RssIndirTblCmd) == 24);
 C_ASSERT(sizeof(A222RssGenericCfgCmd) == 24);
+C_ASSERT(sizeof(A222RssInputTupleCmd) == 24);
 C_ASSERT(sizeof(A222RssTcModeCmd) == 24);
 C_ASSERT(sizeof(A222MacVlanTblEntryCmd) == 24);
 C_ASSERT(sizeof(A222PromiscCfgCmd) == 24);
 C_ASSERT(sizeof(A222SfpInfoCmd) == 24);
+C_ASSERT(sizeof(ULONG) == sizeof(uint32_t));
+C_ASSERT(A222_RSS_INDIR_TBL_CHUNKS * A222_RSS_ENTRIES_PER_CHUNK == A222_RSS_INDIR_TABLE_SIZE);
 
 typedef struct _A222_LINK_TIMER_CTX
 {
@@ -520,21 +535,23 @@ static NTSTATUS A222ClearSerdesLoopback(
 }
 
 static NTSTATUS A222InitPacketBuffers(
-    _In_ A222_ADAPTER *adapter
+    _In_ A222_ADAPTER *adapter,
+    _In_ ULONG mps
 ) {
     hns3_pkt_buf_cfg_t bufCfg;
     if (!hns3_calc_pkt_buf(
             adapter->PktBufSize,
             adapter->TxBufSize,
             adapter->DvBufSize,
-            A222_DEFAULT_MPS,
+            mps,
             adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
             &bufCfg)) {
         A222LogError(
-            "hns3_calc_pkt_buf failed: PktBuf=%lu TxBuf=%lu DvBuf=%lu Dcb=%u\n",
+            "hns3_calc_pkt_buf failed: PktBuf=%lu TxBuf=%lu DvBuf=%lu Mps=%lu Dcb=%u\n",
             adapter->PktBufSize,
             adapter->TxBufSize,
             adapter->DvBufSize,
+            mps,
             adapter->DcbSupported
         );
         return STATUS_INVALID_PARAMETER;
@@ -626,6 +643,9 @@ static NTSTATUS A222InitPacketBuffers(
 static NTSTATUS A222InitMac(
     _In_ A222_ADAPTER *adapter
 ) {
+    ULONG initialMtu = (adapter->MtuSize != 0u) ? adapter->MtuSize : A222_DEFAULT_MTU;
+    ULONG mps = hns3_mtu_to_mps(initialMtu);
+
     // 0x0309: Speed & duplex
     NTSTATUS status = A222ConfigureSpeedDup(adapter, adapter->Config.DefaultSpeed);
     if (!NT_SUCCESS(status)) {
@@ -638,7 +658,7 @@ static NTSTATUS A222InitMac(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_CONFIG_MAX_FRM_SIZE, FALSE);
         A222ConfigMaxFrmSizeCmd *req = (A222ConfigMaxFrmSizeCmd *)desc.data;
-        req->maxFrmSize = (USHORT)A222_DEFAULT_MPS;
+        req->maxFrmSize = (USHORT)mps;
         req->minFrmSize = (BYTE)A222_MIN_FRAME_SIZE;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -680,7 +700,7 @@ static NTSTATUS A222InitMac(
     }
 
     // 0x0901..0x0905: Packet buffer allocation
-    status = A222InitPacketBuffers(adapter);
+    status = A222InitPacketBuffers(adapter, mps);
     if (!NT_SUCCESS(status)) {
         A222LogError("Packet buffer allocation failed: 0x%08lx\n", status);
         return status;
@@ -1104,35 +1124,23 @@ static NTSTATUS A222InitRss(
 ) {
     NTSTATUS status;
 
+    adapter->RssEnabled = FALSE;
+    adapter->RssIndirInitialized = FALSE;
+    adapter->RssProtocolType = 0u;
+    RtlZeroMemory(adapter->RssIndirTable, sizeof(adapter->RssIndirTable));
+    RtlCopyMemory(adapter->RssKey, A222DefaultRssKey, sizeof(adapter->RssKey));
+
     // 0x0D07 x 32: Indirection table -> all TQP 0
-    for (USHORT i = 0u; i < A222_RSS_INDIR_TBL_CHUNKS; i++) {
-        A222CmdDesc desc;
-        A222InitCmdDesc(&desc, A222_OPC_RSS_INDIR_TABLE, FALSE);
-        A222RssIndirTblCmd *req = (A222RssIndirTblCmd *)desc.data;
-        req->startTableIndex = (USHORT)(i * A222_RSS_ENTRIES_PER_CHUNK);
-        req->rssSetBitmap = 0xFFFFu;
-        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
+    const USHORT zeroQueue = 0u;
+    status = A222SetRssIndirTable(adapter, &zeroQueue, 1u);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     // 0x0D01 x 3: Toeplitz (hfunc=0) + 40B MS key
-    for (BYTE k = 0u; k < 3u; k++) {
-        A222CmdDesc desc;
-        A222InitCmdDesc(&desc, A222_OPC_RSS_GENERIC_CONFIG, FALSE);
-        A222RssGenericCfgCmd *req = (A222RssGenericCfgCmd *)desc.data;
-        req->hashConfig = (BYTE)(k << 4);
-        ULONG offset = (ULONG)k * A222_RSS_KEY_CHUNK_SIZE;
-        ULONG copyLen = A222_RSS_KEY_SIZE - offset;
-        if (copyLen > A222_RSS_KEY_CHUNK_SIZE) {
-            copyLen = A222_RSS_KEY_CHUNK_SIZE;
-        }
-        RtlCopyMemory(req->hashKey, &A222DefaultRssKey[offset], copyLen);
-        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
+    status = A222SetRssHashKey(adapter, A222DefaultRssKey, sizeof(A222DefaultRssKey));
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     // 0x0D02: RSS input tuples
@@ -1159,6 +1167,220 @@ static NTSTATUS A222InitRss(
         if (!NT_SUCCESS(status)) {
             return status;
         }
+    }
+
+    return STATUS_SUCCESS;
+}
+
+static VOID A222PrepareMcEntry(
+    _Out_ A222MacVlanTblEntryCmd *req,
+    _In_reads_bytes_(6) const BYTE mac[6]
+) {
+    RtlZeroMemory(req, sizeof(*req));
+    req->flags = 0x01u;
+    req->entryType = 0x02u;
+    req->mcMacEn = 0x01u;
+    req->egressPort = 0u;
+    RtlCopyMemory(req->macAddr, mac, 6u);
+}
+
+static BOOLEAN A222MacInList(
+    _In_reads_bytes_(count * 6u) const BYTE *list,
+    _In_ ULONG count,
+    _In_reads_bytes_(6) const BYTE mac[6]
+) {
+    for (ULONG i = 0u; i < count; i++) {
+        if (RtlEqualMemory(&list[(SIZE_T)i * 6u], mac, 6u)) {
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+
+static NTSTATUS A222AddMcMacAddr(
+    _In_ A222_ADAPTER *adapter,
+    _In_reads_bytes_(6) const BYTE mac[6],
+    _Out_ BOOLEAN *overflow
+) {
+    *overflow = FALSE;
+
+    if ((mac[0] & 0x01u) == 0u) {
+        return STATUS_SUCCESS;
+    }
+
+    A222MacVlanTblEntryCmd req;
+    A222PrepareMcEntry(&req, mac);
+
+    A222CmdDesc descs[3];
+    for (ULONG i = 0u; i < 3u; i++) {
+        A222InitCmdDesc(&descs[i], A222_OPC_MAC_VLAN_ADD, TRUE);
+        if (i < 2u) {
+            descs[i].flags |= A222_CMD_FLAG_NEXT;
+        }
+    }
+    RtlCopyMemory(descs[0].data, &req, sizeof(req));
+
+    NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 3u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError(
+            "MC lookup (0x1000) failed for %02x:%02x:%02x:%02x:%02x:%02x: 0x%08lx\n",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+        );
+        return status;
+    }
+
+    BYTE respCode = ((const A222MacVlanTblEntryCmd *)descs[0].data)->respCode;
+    if (respCode != 0u) {
+        RtlZeroMemory(descs[0].data, sizeof(descs[0].data));
+        RtlZeroMemory(descs[1].data, sizeof(descs[1].data));
+        RtlZeroMemory(descs[2].data, sizeof(descs[2].data));
+    }
+
+    (VOID)hns3_mc_bitmap_update(
+        (uint32_t *)descs[1].data,
+        (uint32_t *)descs[2].data,
+        0u,
+        HNS3_TRUE
+    );
+
+    for (ULONG i = 0u; i < 3u; i++) {
+        descs[i].opcode = A222_OPC_MAC_VLAN_ADD;
+        A222ReuseCmdDesc(&descs[i], FALSE);
+        if (i < 2u) {
+            descs[i].flags |= A222_CMD_FLAG_NEXT;
+        }
+    }
+    RtlCopyMemory(descs[0].data, &req, sizeof(req));
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 3u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError(
+            "MC add (0x1000) failed for %02x:%02x:%02x:%02x:%02x:%02x: 0x%08lx\n",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+        );
+        return status;
+    }
+
+    respCode = ((const A222MacVlanTblEntryCmd *)descs[0].data)->respCode;
+    if (respCode == 0u || respCode == 1u) {
+        return STATUS_SUCCESS;
+    }
+    if (respCode == 2u || respCode == 3u) {
+        A222LogInfo(
+            "MC table overflow (respCode=%u) adding %02x:%02x:%02x:%02x:%02x:%02x\n",
+            respCode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        *overflow = TRUE;
+        return STATUS_SUCCESS;
+    }
+
+    A222LogError(
+        "MC add (0x1000) unexpected respCode=%u for %02x:%02x:%02x:%02x:%02x:%02x\n",
+        respCode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    return STATUS_UNSUCCESSFUL;
+}
+
+static NTSTATUS A222RemoveMcMacAddr(
+    _In_ A222_ADAPTER *adapter,
+    _In_reads_bytes_(6) const BYTE mac[6]
+) {
+    if ((mac[0] & 0x01u) == 0u) {
+        return STATUS_SUCCESS;
+    }
+
+    A222MacVlanTblEntryCmd req;
+    A222PrepareMcEntry(&req, mac);
+
+    A222CmdDesc descs[3];
+    for (ULONG i = 0u; i < 3u; i++) {
+        A222InitCmdDesc(&descs[i], A222_OPC_MAC_VLAN_ADD, TRUE);
+        if (i < 2u) {
+            descs[i].flags |= A222_CMD_FLAG_NEXT;
+        }
+    }
+    RtlCopyMemory(descs[0].data, &req, sizeof(req));
+
+    NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 3u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError(
+            "MC lookup before remove (0x1000) failed for %02x:%02x:%02x:%02x:%02x:%02x: 0x%08lx\n",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+        );
+        return status;
+    }
+
+    BYTE respCode = ((const A222MacVlanTblEntryCmd *)descs[0].data)->respCode;
+    if (respCode == 1u) {
+        return STATUS_SUCCESS;
+    }
+    if (respCode != 0u) {
+        A222LogError(
+            "MC lookup before remove (0x1000) unexpected respCode=%u for %02x:%02x:%02x:%02x:%02x:%02x\n",
+            respCode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        return STATUS_UNSUCCESSFUL;
+    }
+
+    (VOID)hns3_mc_bitmap_update(
+        (uint32_t *)descs[1].data,
+        (uint32_t *)descs[2].data,
+        0u,
+        HNS3_FALSE
+    );
+
+    if (hns3_mc_bitmap_is_empty(
+            (const uint32_t *)descs[1].data,
+            (const uint32_t *)descs[2].data)) {
+        A222CmdDesc rmDesc;
+        A222InitCmdDesc(&rmDesc, A222_OPC_MAC_VLAN_REMOVE, FALSE);
+        RtlCopyMemory(rmDesc.data, &req, sizeof(req));
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &rmDesc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError(
+                "MC remove (0x1001) failed for %02x:%02x:%02x:%02x:%02x:%02x: 0x%08lx\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+            );
+            return status;
+        }
+
+        respCode = ((const A222MacVlanTblEntryCmd *)rmDesc.data)->respCode;
+        if (respCode != 0u && respCode != 1u) {
+            A222LogError(
+                "MC remove (0x1001) unexpected respCode=%u for %02x:%02x:%02x:%02x:%02x:%02x\n",
+                respCode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+            );
+            return STATUS_UNSUCCESSFUL;
+        }
+        return STATUS_SUCCESS;
+    }
+
+    for (ULONG i = 0u; i < 3u; i++) {
+        descs[i].opcode = A222_OPC_MAC_VLAN_ADD;
+        A222ReuseCmdDesc(&descs[i], FALSE);
+        if (i < 2u) {
+            descs[i].flags |= A222_CMD_FLAG_NEXT;
+        }
+    }
+    RtlCopyMemory(descs[0].data, &req, sizeof(req));
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 3u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError(
+            "MC bitmap update on remove (0x1000) failed for %02x:%02x:%02x:%02x:%02x:%02x: 0x%08lx\n",
+            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], status
+        );
+        return status;
+    }
+
+    respCode = ((const A222MacVlanTblEntryCmd *)descs[0].data)->respCode;
+    if (respCode != 0u && respCode != 1u) {
+        A222LogError(
+            "MC bitmap update on remove (0x1000) unexpected respCode=%u for %02x:%02x:%02x:%02x:%02x:%02x\n",
+            respCode, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+        );
+        return STATUS_UNSUCCESSFUL;
     }
 
     return STATUS_SUCCESS;
@@ -1276,6 +1498,9 @@ NTSTATUS A222InitHardwarePf(
     adapter->SupportSfpQuery = (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER) ? TRUE : FALSE;
     adapter->LinkUp = FALSE;
     adapter->MacEnabled = FALSE;
+    RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+    adapter->McAddrCount = 0u;
+    adapter->McTableOverflow = FALSE;
 
     A222LogInfo(
         "PF init start: TQPNum=%u Dcb=%u Media=%u InitSpeed=%lu Mbps\n",
@@ -1472,6 +1697,448 @@ NTSTATUS A222SetPromiscMode(
         );
     }
 
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SyncMulticastList(
+    A222_ADAPTER *adapter,
+    const NET_ADAPTER_LINK_LAYER_ADDRESS *mcList,
+    SIZE_T mcCount,
+    BOOLEAN *mcOverflow
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt64((UINT64)mcCount, "McCount")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+    *mcOverflow = FALSE;
+
+    if (mcCount > 0u && mcList == NULL) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    ULONG oldCount = adapter->McAddrCount;
+    if (oldCount > A222_MAX_MULTICAST_ADDRESSES) {
+        oldCount = A222_MAX_MULTICAST_ADDRESSES;
+    }
+
+    BYTE desiredList[A222_MAX_MULTICAST_ADDRESSES][6];
+    ULONG desiredCount = 0u;
+    BOOLEAN listOverflow = FALSE;
+    RtlZeroMemory(desiredList, sizeof(desiredList));
+
+    for (SIZE_T i = 0u; i < mcCount; i++) {
+        if (mcList[i].Length != 6u || (mcList[i].Address[0] & 0x01u) == 0u) {
+            continue;
+        }
+        if (A222MacInList(&desiredList[0][0], desiredCount, mcList[i].Address)) {
+            continue;
+        }
+        if (desiredCount >= A222_MAX_MULTICAST_ADDRESSES) {
+            listOverflow = TRUE;
+            break;
+        }
+        RtlCopyMemory(desiredList[desiredCount], mcList[i].Address, 6u);
+        desiredCount++;
+    }
+
+    BYTE nextList[A222_MAX_MULTICAST_ADDRESSES][6];
+    ULONG nextCount = 0u;
+    RtlZeroMemory(nextList, sizeof(nextList));
+
+    if (listOverflow) {
+        // Requested list exceeds cap: remove old entries and signal MC promisc fallback.
+        for (ULONG i = 0u; i < oldCount; i++) {
+            NTSTATUS rmStatus = A222RemoveMcMacAddr(adapter, adapter->McAddrList[i]);
+            if (!NT_SUCCESS(rmStatus) && nextCount < A222_MAX_MULTICAST_ADDRESSES) {
+                RtlCopyMemory(nextList[nextCount], adapter->McAddrList[i], 6u);
+                nextCount++;
+            }
+        }
+
+        RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+        if (nextCount > 0u) {
+            RtlCopyMemory(adapter->McAddrList, nextList, (SIZE_T)nextCount * 6u);
+        }
+        adapter->McAddrCount = nextCount;
+        adapter->McTableOverflow = TRUE;
+        *mcOverflow = TRUE;
+
+        A222LogInfo(
+            "MC list overflow: requested=%lu > max=%u; cleared old entries (kept=%lu)\n",
+            (ULONG)mcCount,
+            A222_MAX_MULTICAST_ADDRESSES,
+            nextCount
+        );
+        goto out;
+    }
+
+    // Phase 1: Remove old MC MACs not present in the new list
+    for (ULONG i = 0u; i < oldCount; i++) {
+        if (A222MacInList(&desiredList[0][0], desiredCount, adapter->McAddrList[i])) {
+            if (nextCount < A222_MAX_MULTICAST_ADDRESSES) {
+                RtlCopyMemory(nextList[nextCount], adapter->McAddrList[i], 6u);
+                nextCount++;
+            }
+        } else {
+            status = A222RemoveMcMacAddr(adapter, adapter->McAddrList[i]);
+            if (!NT_SUCCESS(status)) {
+                for (ULONG rem = i; rem < oldCount && nextCount < A222_MAX_MULTICAST_ADDRESSES; rem++) {
+                    RtlCopyMemory(nextList[nextCount], adapter->McAddrList[rem], 6u);
+                    nextCount++;
+                }
+                RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+                if (nextCount > 0u) {
+                    RtlCopyMemory(adapter->McAddrList, nextList, (SIZE_T)nextCount * 6u);
+                }
+                adapter->McAddrCount = nextCount;
+                goto out;
+            }
+        }
+    }
+
+    // Phase 2: Add new MC MACs not already present in the old list
+    BOOLEAN hwOverflow = FALSE;
+    for (ULONG i = 0u; i < desiredCount; i++) {
+        if (A222MacInList(&nextList[0][0], nextCount, desiredList[i])) {
+            continue;
+        }
+
+        BOOLEAN addOverflow = FALSE;
+        status = A222AddMcMacAddr(adapter, desiredList[i], &addOverflow);
+        if (!NT_SUCCESS(status)) {
+            RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+            if (nextCount > 0u) {
+                RtlCopyMemory(adapter->McAddrList, nextList, (SIZE_T)nextCount * 6u);
+            }
+            adapter->McAddrCount = nextCount;
+            goto out;
+        }
+
+        if (addOverflow) {
+            hwOverflow = TRUE;
+            break;
+        }
+
+        if (nextCount < A222_MAX_MULTICAST_ADDRESSES) {
+            RtlCopyMemory(nextList[nextCount], desiredList[i], 6u);
+            nextCount++;
+        }
+    }
+
+    RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+    if (nextCount > 0u) {
+        RtlCopyMemory(adapter->McAddrList, nextList, (SIZE_T)nextCount * 6u);
+    }
+    adapter->McAddrCount = nextCount;
+    adapter->McTableOverflow = hwOverflow;
+    *mcOverflow = hwOverflow;
+
+    A222LogInfo(
+        "MC list synced: desired=%lu active=%lu overflow=%u\n",
+        desiredCount,
+        nextCount,
+        hwOverflow
+    );
+
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetMtu(
+    A222_ADAPTER *adapter,
+    ULONG mtuSize
+) {
+    NTSTATUS status = STATUS_SUCCESS;
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt32(mtuSize, "MtuSize")
+    );
+
+    if (mtuSize < A222_MIN_MTU) {
+        mtuSize = A222_MIN_MTU;
+    } else if (mtuSize > A222_MAX_JUMBO_MTU) {
+        mtuSize = A222_MAX_JUMBO_MTU;
+    }
+
+    ULONG mps = hns3_mtu_to_mps(mtuSize);
+
+    // Pre-validate packet buffer geometry before modifying HW max frame size.
+    hns3_pkt_buf_cfg_t validateCfg;
+    if (!hns3_calc_pkt_buf(
+            adapter->PktBufSize,
+            adapter->TxBufSize,
+            adapter->DvBufSize,
+            mps,
+            adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
+            &validateCfg)) {
+        A222LogError("A222SetMtu: unsupported mps=%lu for HW packet buffers\n", mps);
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_CONFIG_MAX_FRM_SIZE, FALSE);
+    A222ConfigMaxFrmSizeCmd *req = (A222ConfigMaxFrmSizeCmd *)desc.data;
+    req->maxFrmSize = (USHORT)mps;
+    req->minFrmSize = (BYTE)A222_MIN_FRAME_SIZE;
+
+    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222SetMtu: CONFIG_MAX_FRM_SIZE (0x0308, mps=%lu) failed: 0x%08lx\n", mps, status);
+        goto out;
+    }
+
+    status = A222InitPacketBuffers(adapter, mps);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222SetMtu: packet buffer update (mps=%lu) failed: 0x%08lx\n", mps, status);
+        // Best-effort rollback of 0x0308 to the previous MTU's MPS so HW stays consistent.
+        ULONG prevMtu = (adapter->MtuSize != 0u) ? adapter->MtuSize : A222_DEFAULT_MTU;
+        ULONG prevMps = hns3_mtu_to_mps(prevMtu);
+        A222InitCmdDesc(&desc, A222_OPC_CONFIG_MAX_FRM_SIZE, FALSE);
+        req = (A222ConfigMaxFrmSizeCmd *)desc.data;
+        req->maxFrmSize = (USHORT)prevMps;
+        req->minFrmSize = (BYTE)A222_MIN_FRAME_SIZE;
+        (VOID)ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        goto out;
+    }
+
+    adapter->MtuSize = mtuSize;
+    adapter->RxBufSize = (USHORT)((mtuSize + ETH_LENGTH_OF_HEADER > A222_RX_BUF_SIZE_2K) ?
+        A222_RX_BUF_SIZE_4K : A222_RX_BUF_SIZE_2K);
+    adapter->RxBdLenType = (adapter->RxBufSize == A222_RX_BUF_SIZE_4K) ?
+        A222_BD_SIZE_4096_TYPE : A222_BD_SIZE_2048_TYPE;
+
+    A222LogInfo("MTU set: mtu=%lu mps=%lu rxBufSize=%u\n", mtuSize, mps, adapter->RxBufSize);
+
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetRssHashKey(
+    A222_ADAPTER *adapter,
+    const BYTE *key,
+    SIZE_T keyLen
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt64((UINT64)keyLen, "KeyLen")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (key == NULL || keyLen != A222_RSS_KEY_SIZE) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    // 0x0D01 x 3: Toeplitz (hfunc=0) + 40-byte key (16, 16, 8 bytes + zero tail)
+    for (BYTE k = 0u; k < 3u; k++) {
+        A222CmdDesc desc;
+        A222InitCmdDesc(&desc, A222_OPC_RSS_GENERIC_CONFIG, FALSE);
+        A222RssGenericCfgCmd *req = (A222RssGenericCfgCmd *)desc.data;
+        req->hashConfig = (BYTE)(k << 4);
+        SIZE_T offset = (SIZE_T)k * A222_RSS_KEY_CHUNK_SIZE;
+        SIZE_T copyLen = A222_RSS_KEY_SIZE - offset;
+        if (copyLen > A222_RSS_KEY_CHUNK_SIZE) {
+            copyLen = A222_RSS_KEY_CHUNK_SIZE;
+        }
+        RtlCopyMemory(req->hashKey, &key[offset], copyLen);
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError("A222SetRssHashKey (0x0D01 chunk=%u) failed: 0x%08lx\n", k, status);
+            goto out;
+        }
+    }
+
+    if (key != adapter->RssKey) {
+        RtlCopyMemory(adapter->RssKey, key, A222_RSS_KEY_SIZE);
+    }
+
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetRssIndirTable(
+    A222_ADAPTER *adapter,
+    const USHORT *indirTable,
+    SIZE_T tableSize
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt64((UINT64)tableSize, "TableSize")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (indirTable == NULL ||
+        tableSize == 0u ||
+        tableSize > A222_RSS_INDIR_TABLE_SIZE ||
+        (A222_RSS_INDIR_TABLE_SIZE % tableSize) != 0u) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    // 0x0D07: Program 16-entry chunks (skip unchanged chunks after initial load to minimize DISPATCH_LEVEL work)
+    for (USHORT i = 0u; i < A222_RSS_INDIR_TBL_CHUNKS; i++) {
+        USHORT startIdx = (USHORT)(i * A222_RSS_ENTRIES_PER_CHUNK);
+
+        if (adapter->RssIndirInitialized) {
+            BOOLEAN chunkChanged = FALSE;
+            for (USHORT j = 0u; j < A222_RSS_ENTRIES_PER_CHUNK; j++) {
+                SIZE_T idx = (SIZE_T)startIdx + (SIZE_T)j;
+                if (adapter->RssIndirTable[idx] != indirTable[idx % tableSize]) {
+                    chunkChanged = TRUE;
+                    break;
+                }
+            }
+            if (!chunkChanged) {
+                continue;
+            }
+        }
+
+        A222CmdDesc desc;
+        A222InitCmdDesc(&desc, A222_OPC_RSS_INDIR_TABLE, FALSE);
+        A222RssIndirTblCmd *req = (A222RssIndirTblCmd *)desc.data;
+        req->startTableIndex = startIdx;
+        req->rssSetBitmap = 0xFFFFu;
+
+        for (USHORT j = 0u; j < A222_RSS_ENTRIES_PER_CHUNK; j++) {
+            SIZE_T idx = (SIZE_T)startIdx + (SIZE_T)j;
+            USHORT qid = indirTable[idx % tableSize];
+            req->rssQidL[j] = (BYTE)(qid & 0xFFu);
+        }
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError(
+                "A222SetRssIndirTable (0x0D07 start=%u) failed: 0x%08lx\n",
+                req->startTableIndex,
+                status
+            );
+            adapter->RssIndirInitialized = FALSE;
+            goto out;
+        }
+
+        for (USHORT j = 0u; j < A222_RSS_ENTRIES_PER_CHUNK; j++) {
+            SIZE_T idx = (SIZE_T)startIdx + (SIZE_T)j;
+            adapter->RssIndirTable[idx] = indirTable[idx % tableSize];
+        }
+    }
+
+    adapter->RssIndirInitialized = TRUE;
+
+out:
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetRssConfig(
+    A222_ADAPTER *adapter,
+    BOOLEAN enable,
+    ULONG protocolType,
+    USHORT activeQueues
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingBoolean(enable, "Enable"),
+        TraceLoggingHexUInt32(protocolType, "ProtocolType"),
+        TraceLoggingUInt16(activeQueues, "ActiveQueues")
+    );
+
+    NTSTATUS status = STATUS_SUCCESS;
+
+    if (!enable || activeQueues <= 1u) {
+        // 0x0D08: TC0 valid, offset=0, size=1 (0x8000)
+        A222CmdDesc desc;
+        A222InitCmdDesc(&desc, A222_OPC_RSS_TC_MODE, FALSE);
+        A222RssTcModeCmd *req = (A222RssTcModeCmd *)desc.data;
+        req->rssTcMode[0] = hns3_encode_rss_tc_mode(HNS3_TRUE, 0u, 1u);
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError("A222SetRssConfig: disable RSS_TC_MODE (0x0D08) failed: 0x%08lx\n", status);
+            goto out;
+        }
+
+        // 0x0D07: Reset indirection table to all queue 0
+        const USHORT zeroQueue = 0u;
+        status = A222SetRssIndirTable(adapter, &zeroQueue, 1u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError("A222SetRssConfig: reset indirection table failed: 0x%08lx\n", status);
+            goto out;
+        }
+
+        WriteBooleanNoFence(&adapter->RssEnabled, FALSE);
+        KeMemoryBarrier();
+        WriteULongNoFence(&adapter->RssProtocolType, 0u);
+
+        A222LogInfo("RSS disabled (tcMode=0x%04x)\n", req->rssTcMode[0]);
+        goto out;
+    }
+
+    // 0x0D02: Program input tuples from protocolType
+    {
+        hns3_rss_tuples_t tuples;
+        hns3_rss_build_tuples(protocolType, &tuples);
+
+        A222CmdDesc desc;
+        A222InitCmdDesc(&desc, A222_OPC_RSS_INPUT_TUPLE, FALSE);
+        A222RssInputTupleCmd *req = (A222RssInputTupleCmd *)desc.data;
+        req->ipv4TcpEn = tuples.ipv4_tcp_en;
+        req->ipv4UdpEn = tuples.ipv4_udp_en;
+        req->ipv4SctpEn = tuples.ipv4_sctp_en;
+        req->ipv4FragmentEn = tuples.ipv4_fragment_en;
+        req->ipv6TcpEn = tuples.ipv6_tcp_en;
+        req->ipv6UdpEn = tuples.ipv6_udp_en;
+        req->ipv6SctpEn = tuples.ipv6_sctp_en;
+        req->ipv6FragmentEn = tuples.ipv6_fragment_en;
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError("A222SetRssConfig: RSS_INPUT_TUPLE (0x0D02) failed: 0x%08lx\n", status);
+            goto out;
+        }
+    }
+
+    // 0x0D08: Program TC0 RSS size = activeQueues
+    {
+        A222CmdDesc desc;
+        A222InitCmdDesc(&desc, A222_OPC_RSS_TC_MODE, FALSE);
+        A222RssTcModeCmd *req = (A222RssTcModeCmd *)desc.data;
+        req->rssTcMode[0] = hns3_encode_rss_tc_mode(HNS3_TRUE, 0u, activeQueues);
+
+        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+        if (!NT_SUCCESS(status)) {
+            A222LogError("A222SetRssConfig: enable RSS_TC_MODE (0x0D08) failed: 0x%08lx\n", status);
+            goto out;
+        }
+
+        WriteULongNoFence(&adapter->RssProtocolType, protocolType);
+        KeMemoryBarrier();
+        WriteBooleanNoFence(&adapter->RssEnabled, TRUE);
+
+        A222LogInfo(
+            "RSS enabled: queues=%u proto=0x%08lx tcMode=0x%04x\n",
+            activeQueues,
+            protocolType,
+            req->rssTcMode[0]
+        );
+    }
+
+out:
     TraceExitResult(status);
     return status;
 }

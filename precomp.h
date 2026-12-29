@@ -11,5 +11,6 @@
 
 #include <net/checksum.h>
 #include <net/logicaladdress.h>
+#include <net/packethash.h>
 //#include <net/lso.h>
 #include <net/virtualaddress.h>

@@ -10,12 +10,21 @@
 #include "ring.h"
 #include "trace.h"
 
-#define A222_DATA_VECTOR_ID        1u
 #define A222_MIN_TQP_DESC_NUM      72u
-#define A222_MAX_RX_DESC_NUM       512u
-#define A222_RX_BUF_MAX_LEN        2048u
+#define A222_MAX_RX_DESC_NUM       1024u
 #define A222_TX_PAD_BUF_SIZE       64u
 #define A222_QUEUE_POOL_TAG        'Q22A'
+
+C_ASSERT(NetPacketRxChecksumEvaluationNotChecked == HNS3_CSUM_EVAL_NOT_CHECKED);
+C_ASSERT(NetPacketRxChecksumEvaluationValid == HNS3_CSUM_EVAL_VALID);
+C_ASSERT(NetPacketRxChecksumEvaluationInvalid == HNS3_CSUM_EVAL_INVALID);
+C_ASSERT(NetPacketHashProtocolTypeNone == HNS3_RSS_PROTO_NONE);
+C_ASSERT(NetPacketHashProtocolTypeIPv4 == HNS3_RSS_PROTO_IPV4);
+C_ASSERT(NetPacketHashProtocolTypeIPv4Options == HNS3_RSS_PROTO_IPV4_OPTIONS);
+C_ASSERT(NetPacketHashProtocolTypeIPv6 == HNS3_RSS_PROTO_IPV6);
+C_ASSERT(NetPacketHashProtocolTypeIPv6Extensions == HNS3_RSS_PROTO_IPV6_EXT);
+C_ASSERT(NetPacketHashProtocolTypeTcp == HNS3_RSS_PROTO_TCP);
+C_ASSERT(NetPacketHashProtocolTypeUdp == HNS3_RSS_PROTO_UDP);
 
 struct _A222_TX_QUEUE
 {
@@ -23,6 +32,8 @@ struct _A222_TX_QUEUE
     NETPACKETQUEUE Queue;
     const NET_RING_COLLECTION *Rings;
     NET_EXTENSION LogicalAddressExt;
+    NET_EXTENSION ChecksumExt;
+    NET_EXTENSION VirtualAddressExt;
 
     WDFCOMMONBUFFER PadBuffer;
     PHYSICAL_ADDRESS PadBufferPa;
@@ -34,6 +45,7 @@ struct _A222_TX_QUEUE
     USHORT DescCount;
     USHORT NextToUse;
     USHORT NextToClean;
+    BOOLEAN Started;
 
     volatile LONG NotificationArmed;
 };
@@ -44,14 +56,20 @@ struct _A222_RX_QUEUE
     NETPACKETQUEUE Queue;
     const NET_RING_COLLECTION *Rings;
     NET_EXTENSION LogicalAddressExt;
+    NET_EXTENSION VirtualAddressExt;
+    NET_EXTENSION ChecksumExt;
+    NET_EXTENSION HashExt;
 
     USHORT TqpId;
     USHORT DescCount;
     USHORT NextToUse;
     USHORT NextToClean;
     USHORT PostedCount;
+    USHORT RxBufSize;
+    ULONG RxBdLenType;
     BOOLEAN Primed;
     BOOLEAN DropUntilFe;
+    BOOLEAN Started;
 
     volatile LONG NotificationArmed;
 };
@@ -77,6 +95,12 @@ static inline ULONG A222TqpRegOffset(
     _In_ USHORT tqpId
 ) {
     return A222_TQP_REG_OFFSET + (ULONG)tqpId * A222_TQP_REG_SIZE;
+}
+
+static inline ULONG A222TqpVectorId(
+    _In_ USHORT tqpId
+) {
+    return (ULONG)tqpId + 1u;
 }
 
 static USHORT A222ComputeTxDescCount(
@@ -148,13 +172,14 @@ static VOID A222EnsureVectorBound(
         return;
     }
 
-    A222ConfigureDataVector(adapter, A222_DATA_VECTOR_ID);
+    ULONG vecId = A222TqpVectorId(tqpId);
+    A222ConfigureDataVector(adapter, vecId);
 
-    NTSTATUS status = BindRingToVectorSync(adapter, A222_DATA_VECTOR_ID, tqpId, TRUE);
+    NTSTATUS status = BindRingToVectorSync(adapter, (USHORT)vecId, tqpId, TRUE);
     if (!NT_SUCCESS(status)) {
         A222LogError(
-            "BindRingToVectorSync(bind, vec=%u, tqp=%u) failed: 0x%08lx\n",
-            A222_DATA_VECTOR_ID,
+            "BindRingToVectorSync(bind, vec=%lu, tqp=%u) failed: 0x%08lx\n",
+            vecId,
             tqpId,
             status
         );
@@ -182,7 +207,7 @@ static VOID A222DisableSharedTqpRing(
     ULONG tqpOffset = A222TqpRegOffset(tqpId);
     KIRQL oldIrql;
 
-    KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    KeAcquireSpinLock(&tqp->Lock, &oldIrql);
     if (adapter->ConfRegBase != NULL) {
         ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
         if ((en & 1u) != 0u) {
@@ -192,9 +217,9 @@ static VOID A222DisableSharedTqpRing(
     }
     tqp->RingEnabled = FALSE;
     tqp->DeferredTxDoorbell = 0u;
-    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
-    A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, FALSE);
+    A222SetDataVectorMask(adapter, A222TqpVectorId(tqpId), FALSE);
 }
 
 static VOID A222FinalizeTqpTeardown(
@@ -215,17 +240,182 @@ static VOID A222FinalizeTqpTeardown(
     }
 
     if (tqp->VectorBound) {
-        status = BindRingToVectorSync(adapter, A222_DATA_VECTOR_ID, tqpId, FALSE);
+        ULONG vecId = A222TqpVectorId(tqpId);
+        status = BindRingToVectorSync(adapter, (USHORT)vecId, tqpId, FALSE);
         if (!NT_SUCCESS(status)) {
             A222LogError(
-                "BindRingToVectorSync(unbind, vec=%u, tqp=%u) failed: 0x%08lx\n",
-                A222_DATA_VECTOR_ID,
+                "BindRingToVectorSync(unbind, vec=%lu, tqp=%u) failed: 0x%08lx\n",
+                vecId,
                 tqpId,
                 status
             );
         }
         tqp->VectorBound = FALSE;
     }
+}
+
+/* ============================================================================
+ * SG Packet Helpers (TX Checksum V2 UDP Erratum)
+ * ============================================================================ */
+
+static BOOLEAN A222ReadPacketBytes(
+    _In_ NET_RING *fr,
+    _In_ UINT32 fragIndex,
+    _In_ USHORT fragCount,
+    _In_ const NET_EXTENSION *vaExt,
+    _In_ ULONG byteOffset,
+    _Out_writes_bytes_(outLen) UCHAR *outBuf,
+    _In_ ULONG outLen
+) {
+    if (!vaExt->Enabled || outLen == 0u) {
+        return FALSE;
+    }
+
+    ULONG curPos = 0u;
+    ULONG copied = 0u;
+
+    for (USHORT k = 0u; k < fragCount && copied < outLen; k++) {
+        UINT32 fIdx = NetRingAdvanceIndex(fr, fragIndex, (INT32)k);
+        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+        ULONG fragLen = (ULONG)frag->ValidLength;
+        if (fragLen == 0u) {
+            continue;
+        }
+
+        ULONG fragEnd = curPos + fragLen;
+        ULONG wantPos = byteOffset + copied;
+        if (fragEnd > wantPos) {
+            ULONG inFragOff = wantPos - curPos;
+            ULONG avail = fragLen - inFragOff;
+            ULONG remain = outLen - copied;
+            ULONG take = (avail < remain) ? avail : remain;
+
+            const NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                NetExtensionGetFragmentVirtualAddress(vaExt, fIdx);
+            if (fva == NULL || fva->VirtualAddress == NULL) {
+                return FALSE;
+            }
+            const UCHAR *va = (const UCHAR *)fva->VirtualAddress + frag->Offset;
+            RtlCopyMemory(outBuf + copied, va + inFragOff, take);
+            copied += take;
+        }
+        curPos = fragEnd;
+    }
+
+    return (copied == outLen) ? TRUE : FALSE;
+}
+
+static BOOLEAN A222WritePacketU16(
+    _In_ NET_RING *fr,
+    _In_ UINT32 fragIndex,
+    _In_ USHORT fragCount,
+    _In_ const NET_EXTENSION *vaExt,
+    _In_ ULONG byteOffset,
+    _In_ USHORT valHostBe
+) {
+    if (!vaExt->Enabled) {
+        return FALSE;
+    }
+
+    UCHAR bytes[2];
+    bytes[0] = (UCHAR)((valHostBe >> 8) & 0xFFu);
+    bytes[1] = (UCHAR)(valHostBe & 0xFFu);
+
+    ULONG curPos = 0u;
+    ULONG written = 0u;
+
+    for (USHORT k = 0u; k < fragCount && written < 2u; k++) {
+        UINT32 fIdx = NetRingAdvanceIndex(fr, fragIndex, (INT32)k);
+        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+        ULONG fragLen = (ULONG)frag->ValidLength;
+        if (fragLen == 0u) {
+            continue;
+        }
+
+        ULONG fragEnd = curPos + fragLen;
+        ULONG wantPos = byteOffset + written;
+        if (fragEnd > wantPos) {
+            ULONG inFragOff = wantPos - curPos;
+            ULONG avail = fragLen - inFragOff;
+            ULONG remain = 2u - written;
+            ULONG take = (avail < remain) ? avail : remain;
+
+            NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                NetExtensionGetFragmentVirtualAddress(vaExt, fIdx);
+            if (fva == NULL || fva->VirtualAddress == NULL) {
+                return FALSE;
+            }
+            UCHAR *va = (UCHAR *)fva->VirtualAddress + frag->Offset;
+            RtlCopyMemory(va + inFragOff, bytes + written, take);
+            written += take;
+        }
+        curPos = fragEnd;
+    }
+
+    return (written == 2u) ? TRUE : FALSE;
+}
+
+static BOOLEAN A222SwCompleteUdpChecksum(
+    _In_ NET_RING *fr,
+    _In_ UINT32 fragIndex,
+    _In_ USHORT fragCount,
+    _In_ const NET_EXTENSION *vaExt,
+    _In_ ULONG l4Offset,
+    _In_ ULONG totalLen
+) {
+    if (!vaExt->Enabled || l4Offset + 8u > totalLen) {
+        return FALSE;
+    }
+
+    ULONG csumEnd = totalLen;
+    UCHAR udpLenBytes[2];
+    if (A222ReadPacketBytes(fr, fragIndex, fragCount, vaExt, l4Offset + 4u, udpLenBytes, 2u)) {
+        ULONG hdrUdpLen = ((ULONG)udpLenBytes[0] << 8) | (ULONG)udpLenBytes[1];
+        if (hdrUdpLen >= 8u && l4Offset + hdrUdpLen <= totalLen) {
+            csumEnd = l4Offset + hdrUdpLen;
+        }
+    }
+
+    ULONG udpBytes = csumEnd - l4Offset;
+    ULONG sum = 0u;
+    ULONG curPos = 0u;
+    ULONG processed = 0u;
+
+    for (USHORT k = 0u; k < fragCount && processed < udpBytes; k++) {
+        UINT32 fIdx = NetRingAdvanceIndex(fr, fragIndex, (INT32)k);
+        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+        ULONG fragLen = (ULONG)frag->ValidLength;
+        if (fragLen == 0u) {
+            continue;
+        }
+
+        ULONG fragEnd = curPos + fragLen;
+        ULONG wantPos = l4Offset + processed;
+        if (fragEnd > wantPos) {
+            ULONG inFragOff = wantPos - curPos;
+            ULONG avail = fragLen - inFragOff;
+            ULONG remain = udpBytes - processed;
+            ULONG take = (avail < remain) ? avail : remain;
+
+            const NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                NetExtensionGetFragmentVirtualAddress(vaExt, fIdx);
+            if (fva == NULL || fva->VirtualAddress == NULL) {
+                return FALSE;
+            }
+            const UCHAR *va = (const UCHAR *)fva->VirtualAddress + frag->Offset + inFragOff;
+            hns3_bool_t oddStart = ((processed & 1u) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+            sum = hns3_csum_add_bytes(sum, va, take, oddStart);
+            processed += take;
+        }
+        curPos = fragEnd;
+    }
+
+    if (processed != udpBytes) {
+        return FALSE;
+    }
+
+    USHORT csum = hns3_csum_fold_udp(sum);
+    return A222WritePacketU16(fr, fragIndex, fragCount, vaExt, l4Offset + 6u, csum);
 }
 
 /* ============================================================================
@@ -245,10 +435,17 @@ NTSTATUS A222CreateTxQueue(
         TraceLoggingUInt32(queueId, "QueueId")
     );
 
-    if (adapter == NULL || adapter->TQPs == NULL || queueId != 0u || queueId >= adapter->TQPNum) {
+    if (adapter == NULL || adapter->TQPs == NULL ||
+        queueId >= adapter->ActiveQueueCount ||
+        queueId >= adapter->TQPNum ||
+        queueId >= A222_MAX_QUEUES) {
         status = STATUS_INVALID_PARAMETER;
-        A222LogError("A222CreateTxQueue: invalid queueId=%lu (TQPNum=%u)\n",
-            queueId, adapter != NULL ? adapter->TQPNum : 0u);
+        A222LogError(
+            "A222CreateTxQueue: invalid queueId=%lu (ActiveQ=%u TQPNum=%u)\n",
+            queueId,
+            adapter != NULL ? adapter->ActiveQueueCount : 0u,
+            adapter != NULL ? adapter->TQPNum : 0u
+        );
         goto out;
     }
 
@@ -308,6 +505,22 @@ NTSTATUS A222CreateTxQueue(
         goto out;
     }
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_CHECKSUM_NAME,
+        NET_PACKET_EXTENSION_CHECKSUM_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetTxQueueGetExtension(queue, &extQuery, &tx->ChecksumExt);
+
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+        NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
+        NetExtensionTypeFragment
+    );
+    NetTxQueueGetExtension(queue, &extQuery, &tx->VirtualAddressExt);
+
     const NET_RING *pr = NetRingCollectionGetPacketRing(tx->Rings);
     tx->PacketRingSize = pr->NumberOfElements;
 
@@ -347,20 +560,22 @@ NTSTATUS A222CreateTxQueue(
     RtlZeroMemory(padVa, A222_TX_PAD_BUF_SIZE);
     tx->PadBufferPa = WdfCommonBufferGetAlignedLogicalAddress(tx->PadBuffer);
 
-    if (tx->TqpId == 0u) {
+    {
         KIRQL oldIrql;
         KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
-        adapter->TxQueue0 = tx;
+        adapter->TxQueues[tx->TqpId] = tx;
         KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
     }
 
     A222LogInfo(
-        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx\n",
+        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx csumExt=%u vaExt=%u\n",
         tx->TqpId,
         tx->DescCount,
         tx->PacketRingSize,
         NetRingCollectionGetFragmentRing(tx->Rings)->NumberOfElements,
-        (unsigned long long)tx->PadBufferPa.QuadPart
+        (unsigned long long)tx->PadBufferPa.QuadPart,
+        tx->ChecksumExt.Enabled ? 1u : 0u,
+        tx->VirtualAddressExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -392,9 +607,26 @@ static VOID EvtTxQueueStart(
     RtlZeroMemory(tx->PacketBdCounts, (SIZE_T)tx->PacketRingSize * sizeof(USHORT));
     InterlockedExchange(&tx->NotificationArmed, 0);
 
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+
     A222EnsureVectorBound(adapter, tx->TqpId);
 
+    if (!tx->Started) {
+        tx->Started = TRUE;
+        if (adapter->ActiveQueueStartCount == 0u || !adapter->MacEnabled) {
+            NTSTATUS macStatus = A222SetMacMode(adapter, TRUE);
+            if (!NT_SUCCESS(macStatus)) {
+                A222LogError("EvtTxQueueStart: A222SetMacMode(TRUE) failed: 0x%08lx\n", macStatus);
+            }
+        }
+        adapter->ActiveQueueStartCount++;
+    }
+
     KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    adapter->TxQueues[tx->TqpId] = tx;
+    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+
+    KeAcquireSpinLock(&tqp->Lock, &oldIrql);
     BOOLEAN ringAlreadyEnabled = tqp->RingEnabled;
     if (!ringAlreadyEnabled) {
         A222ProgramTxRingRegs(adapter, tx->TqpId, tx->DescCount);
@@ -402,10 +634,9 @@ static VOID EvtTxQueueStart(
     tqp->TxDescCount = tx->DescCount;
     tqp->TxStarted = TRUE;
     tqp->DeferredTxDoorbell = 0u;
-    if (tx->TqpId == 0u) {
-        adapter->TxQueue0 = tx;
-    }
-    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    KeReleaseSpinLock(&tqp->Lock, oldIrql);
+
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
 
     A222LogInfo(
         "TX queue %u started: descCount=%u txPa=0x%016llx ringAlreadyEnabled=%u\n",
@@ -511,6 +742,133 @@ static VOID EvtTxQueueAdvance(
             break;
         }
 
+        // Compute TX checksum offload descriptor word for first BD (HNS3 v2).
+        // Always honor NetPacketTxChecksumActionRequired directly so in-flight
+        // packets never transmit zeroed/pseudo-header checksums during offload toggles.
+        ULONG typeCsVlanTsoLen = 0u;
+        if (tx->ChecksumExt.Enabled) {
+            const NET_PACKET_CHECKSUM *pktCsum =
+                NetExtensionGetPacketChecksum(&tx->ChecksumExt, pr->NextIndex);
+            BOOLEAN reqL3 = (pktCsum->Layer3 == NetPacketTxChecksumActionRequired)
+                            ? TRUE : FALSE;
+            BOOLEAN reqL4 = (pktCsum->Layer4 == NetPacketTxChecksumActionRequired)
+                            ? TRUE : FALSE;
+
+            if (reqL3 || reqL4) {
+                UINT8 l3Type = HNS3_TXD_L3T_NONE;
+                if (NetPacketIsIpv4(pkt)) {
+                    l3Type = HNS3_TXD_L3T_IPV4;
+                } else if (NetPacketIsIpv6(pkt)) {
+                    l3Type = HNS3_TXD_L3T_IPV6;
+                    reqL3 = FALSE;
+                } else {
+                    reqL3 = FALSE;
+                    reqL4 = FALSE;
+                }
+
+                UINT8 l4Type = HNS3_TXD_L4T_UNKNOWN;
+                if (reqL4) {
+                    if (pkt->Layout.Layer4Type == NetPacketLayer4TypeTcp) {
+                        l4Type = HNS3_TXD_L4T_TCP;
+                    } else if (pkt->Layout.Layer4Type == NetPacketLayer4TypeUdp) {
+                        l4Type = HNS3_TXD_L4T_UDP;
+                    } else {
+                        reqL4 = FALSE;
+                    }
+                }
+
+                USHORT l2Len = (USHORT)pkt->Layout.Layer2HeaderLength;
+                USHORT l3Len = (USHORT)pkt->Layout.Layer3HeaderLength;
+                USHORT l4Len = (USHORT)pkt->Layout.Layer4HeaderLength;
+                if (reqL4 && l4Len == 0u) {
+                    if (l4Type == HNS3_TXD_L4T_UDP) {
+                        l4Len = 8u;
+                    } else if (l4Type == HNS3_TXD_L4T_TCP) {
+                        // Non-LSO NDIS TX checksum info may omit TCP header length;
+                        // read TCP data offset from packet bytes when VA is available.
+                        UCHAR tcpOffByte = 0u;
+                        ULONG l4Off = (ULONG)l2Len + (ULONG)l3Len;
+                        if (tx->VirtualAddressExt.Enabled &&
+                            A222ReadPacketBytes(
+                                fr,
+                                pkt->FragmentIndex,
+                                pkt->FragmentCount,
+                                &tx->VirtualAddressExt,
+                                l4Off + 12u,
+                                &tcpOffByte,
+                                1u)) {
+                            USHORT doffBytes = (USHORT)(((tcpOffByte >> 4) & 0x0Fu) << 2);
+                            if (doffBytes >= 20u) {
+                                l4Len = doffBytes;
+                            }
+                        }
+                        if (l4Len == 0u && (l4Off + 20u <= totalLen)) {
+                            l4Len = 20u;
+                        }
+                    }
+                }
+
+                BOOLEAN lengthsValid = (
+                    (l2Len > 0u) && (l2Len <= 510u) &&
+                    (l3Len > 0u) && (l3Len <= 1020u) &&
+                    ((l2Len & 1u) == 0u) &&
+                    ((l3Len & 3u) == 0u) &&
+                    (!reqL4 || (l4Len > 0u && l4Len <= 1020u && (l4Len & 3u) == 0u)) &&
+                    ((ULONG)l2Len + (ULONG)l3Len <= totalLen) &&
+                    (!reqL4 || ((ULONG)l2Len + (ULONG)l3Len + (ULONG)l4Len <= totalLen)))
+                    ? TRUE : FALSE;
+
+                if (lengthsValid) {
+                    // HNS3 v2 erratum: HW silently fails UDP checksum on non-encapsulated
+                    // UDP packets with dst port 4789 (VXLAN), 4790 (VXLAN-GPE), or 6081 (Geneve).
+                    if (reqL4 && l4Type == HNS3_TXD_L4T_UDP && tx->VirtualAddressExt.Enabled) {
+                        ULONG l4Offset = (ULONG)l2Len + (ULONG)l3Len;
+                        UCHAR portBytes[2];
+                        if (A222ReadPacketBytes(
+                                fr,
+                                pkt->FragmentIndex,
+                                pkt->FragmentCount,
+                                &tx->VirtualAddressExt,
+                                l4Offset + 2u,
+                                portBytes,
+                                2u)) {
+                            USHORT dstPort = (USHORT)(((USHORT)portBytes[0] << 8) | (USHORT)portBytes[1]);
+                            if (hns3_is_v2_udp_csum_bug_port(dstPort)) {
+                                if (!A222SwCompleteUdpChecksum(
+                                        fr,
+                                        pkt->FragmentIndex,
+                                        pkt->FragmentCount,
+                                        &tx->VirtualAddressExt,
+                                        l4Offset,
+                                        totalLen)) {
+                                    A222LogError(
+                                        "TX queue %u: SW UDP checksum fallback failed for dstPort=%u\n",
+                                        tx->TqpId,
+                                        dstPort
+                                    );
+                                }
+                                reqL4 = FALSE;
+                                l4Type = HNS3_TXD_L4T_UNKNOWN;
+                                l4Len = 0u;
+                            }
+                        }
+                    }
+
+                    if (reqL3 || reqL4) {
+                        typeCsVlanTsoLen = hns3_tx_csum_encode(
+                            l3Type,
+                            l4Type,
+                            reqL3 ? HNS3_TRUE : HNS3_FALSE,
+                            reqL4 ? HNS3_TRUE : HNS3_FALSE,
+                            l2Len,
+                            l3Len,
+                            reqL4 ? l4Len : 0u
+                        );
+                    }
+                }
+            }
+        }
+
         USHORT written = 0u;
         for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
             UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
@@ -526,6 +884,7 @@ static VOID EvtTxQueueAdvance(
             d->addr = la->LogicalAddress + frag->Offset;
             d->tx.sendSize = (USHORT)frag->ValidLength;
             if (written == 0u) {
+                d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
                 d->tx.paylenOL4Checksum = needPad ? A222_MIN_TX_LEN : totalLen;
             }
             written++;
@@ -565,14 +924,14 @@ static VOID EvtTxQueueAdvance(
         KeMemoryBarrier();
 
         KIRQL oldIrql;
-        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        KeAcquireSpinLock(&tqp->Lock, &oldIrql);
         if (tqp->RingEnabled) {
             // HNS3 TX_RING_TAIL_REG takes the incremental count of newly submitted BDs.
             A222WriteReg(adapter, tqpOffset + A222_TQP_TX_RING_TAIL_REG, submittedBds);
         } else {
             tqp->DeferredTxDoorbell += submittedBds;
         }
-        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
     }
 }
 
@@ -586,7 +945,7 @@ static VOID EvtTxQueueSetNotificationEnabled(
     InterlockedExchange(&tx->NotificationArmed, notificationEnabled ? 1 : 0);
     if (notificationEnabled) {
         A222_ADAPTER *adapter = tx->Adapter;
-        A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, TRUE);
+        A222SetDataVectorMask(adapter, A222TqpVectorId(tx->TqpId), TRUE);
         KeMemoryBarrier();
 
         // Re-check ring after unmasking to close any shared-vector lost-IRQ race.
@@ -647,6 +1006,7 @@ static VOID EvtTxQueueStop(
     ULONG tqpOffset = A222TqpRegOffset(tx->TqpId);
     KIRQL oldIrql;
     BOOLEAN rxStillStarted;
+    BOOLEAN needMacDisable = FALSE;
 
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -655,39 +1015,68 @@ static VOID EvtTxQueueStop(
 
     InterlockedExchange(&tx->NotificationArmed, 0);
 
+    // Clear queue pointer before flushing DPCs to prevent DPC UAF on shared TQP vector.
     KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
-    if (adapter->ConfRegBase != NULL) {
-        ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
-        if ((en & 1u) != 0u) {
-            A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en & ~1u);
-            (VOID)A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
-        }
+    if (adapter->TxQueues[tx->TqpId] == tx) {
+        adapter->TxQueues[tx->TqpId] = NULL;
     }
-    tqp->RingEnabled = FALSE;
-    tqp->TxStarted = FALSE;
-    tqp->DeferredTxDoorbell = 0u;
-    if (tx->TqpId == 0u && adapter->TxQueue0 == tx) {
-        adapter->TxQueue0 = NULL;
-    }
-    rxStillStarted = tqp->RxStarted;
     KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
 
-    A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, FALSE);
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+
+    KeAcquireSpinLock(&tqp->Lock, &oldIrql);
+    tqp->TxStarted = FALSE;
+    tqp->DeferredTxDoorbell = 0u;
+    rxStillStarted = tqp->RxStarted;
+    if (!rxStillStarted) {
+        if (adapter->ConfRegBase != NULL) {
+            ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
+            if ((en & 1u) != 0u) {
+                A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en & ~1u);
+                (VOID)A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
+            }
+        }
+        tqp->RingEnabled = FALSE;
+    }
+    KeReleaseSpinLock(&tqp->Lock, oldIrql);
+
+    if (!rxStillStarted) {
+        A222SetDataVectorMask(adapter, A222TqpVectorId(tx->TqpId), FALSE);
+    }
     KeFlushQueuedDpcs();
 
     tx->NextToUse = 0u;
     tx->NextToClean = 0u;
 
-    if (!rxStillStarted) {
+    if (tx->Started) {
+        tx->Started = FALSE;
+        if (adapter->ActiveQueueStartCount > 0u) {
+            adapter->ActiveQueueStartCount--;
+        }
+        if (adapter->ActiveQueueStartCount == 0u) {
+            needMacDisable = TRUE;
+        }
+    }
+
+    if (needMacDisable) {
         NTSTATUS status = A222SetMacMode(adapter, FALSE);
         if (!NT_SUCCESS(status)) {
             A222LogError("EvtTxQueueStop: A222SetMacMode(FALSE) failed: 0x%08lx\n", status);
         }
+    }
+
+    if (!rxStillStarted) {
         A222FinalizeTqpTeardown(adapter, tx->TqpId);
     }
 
-    A222LogInfo("TX queue %u stopped (rxStillStarted=%u)\n",
-        tx->TqpId, rxStillStarted ? 1u : 0u);
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+    A222LogInfo(
+        "TX queue %u stopped (rxStillStarted=%u needMacDisable=%u)\n",
+        tx->TqpId,
+        rxStillStarted ? 1u : 0u,
+        needMacDisable ? 1u : 0u
+    );
 }
 
 _Use_decl_annotations_
@@ -697,11 +1086,11 @@ static VOID EvtTxQueueCleanup(
     NETPACKETQUEUE queue = (NETPACKETQUEUE)object;
     A222_TX_QUEUE *tx = A222GetTxQueueContext(queue);
 
-    if (tx->Adapter != NULL && tx->TqpId == 0u) {
+    if (tx->Adapter != NULL && tx->TqpId < A222_MAX_QUEUES) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&tx->Adapter->RingStateLock, &oldIrql);
-        if (tx->Adapter->TxQueue0 == tx) {
-            tx->Adapter->TxQueue0 = NULL;
+        if (tx->Adapter->TxQueues[tx->TqpId] == tx) {
+            tx->Adapter->TxQueues[tx->TqpId] = NULL;
         }
         KeReleaseSpinLock(&tx->Adapter->RingStateLock, oldIrql);
     }
@@ -729,10 +1118,17 @@ NTSTATUS A222CreateRxQueue(
         TraceLoggingUInt32(queueId, "QueueId")
     );
 
-    if (adapter == NULL || adapter->TQPs == NULL || queueId != 0u || queueId >= adapter->TQPNum) {
+    if (adapter == NULL || adapter->TQPs == NULL ||
+        queueId >= adapter->ActiveQueueCount ||
+        queueId >= adapter->TQPNum ||
+        queueId >= A222_MAX_QUEUES) {
         status = STATUS_INVALID_PARAMETER;
-        A222LogError("A222CreateRxQueue: invalid queueId=%lu (TQPNum=%u)\n",
-            queueId, adapter != NULL ? adapter->TQPNum : 0u);
+        A222LogError(
+            "A222CreateRxQueue: invalid queueId=%lu (ActiveQ=%u TQPNum=%u)\n",
+            queueId,
+            adapter != NULL ? adapter->ActiveQueueCount : 0u,
+            adapter != NULL ? adapter->TQPNum : 0u
+        );
         goto out;
     }
 
@@ -768,6 +1164,8 @@ NTSTATUS A222CreateRxQueue(
     rx->Queue = queue;
     rx->TqpId = (USHORT)queueId;
     rx->Rings = NetRxQueueGetRingCollection(queue);
+    rx->RxBufSize = (adapter->RxBufSize != 0u) ? adapter->RxBufSize : (USHORT)A222_RX_BUF_SIZE_2K;
+    rx->RxBdLenType = (adapter->RxBufSize != 0u) ? adapter->RxBdLenType : A222_BD_SIZE_2048_TYPE;
 
     NET_EXTENSION_QUERY extQuery;
     NET_EXTENSION_QUERY_INIT(
@@ -783,6 +1181,30 @@ NTSTATUS A222CreateRxQueue(
         goto out;
     }
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
+        NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
+        NetExtensionTypeFragment
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->VirtualAddressExt);
+
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_CHECKSUM_NAME,
+        NET_PACKET_EXTENSION_CHECKSUM_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->ChecksumExt);
+
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_HASH_NAME,
+        NET_PACKET_EXTENSION_HASH_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->HashExt);
+
     const NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
     USHORT rxDescCount = A222ComputeRxDescCount(adapter, fr->NumberOfElements);
     if (rxDescCount < A222_MIN_TQP_DESC_NUM) {
@@ -797,19 +1219,24 @@ NTSTATUS A222CreateRxQueue(
     }
     rx->DescCount = rxDescCount;
 
-    if (rx->TqpId == 0u) {
+    {
         KIRQL oldIrql;
         KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
-        adapter->RxQueue0 = rx;
+        adapter->RxQueues[rx->TqpId] = rx;
         KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
     }
 
     A222LogInfo(
-        "Created RX queue %u: descCount=%u pktRing=%u fragRing=%u\n",
+        "Created RX queue %u: descCount=%u pktRing=%u fragRing=%u rxBuf=%u bdType=%lu vaExt=%u csumExt=%u hashExt=%u\n",
         rx->TqpId,
         rx->DescCount,
         NetRingCollectionGetPacketRing(rx->Rings)->NumberOfElements,
-        fr->NumberOfElements
+        fr->NumberOfElements,
+        rx->RxBufSize,
+        rx->RxBdLenType,
+        rx->VirtualAddressExt.Enabled ? 1u : 0u,
+        rx->ChecksumExt.Enabled ? 1u : 0u,
+        rx->HashExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -850,39 +1277,52 @@ static VOID EvtRxQueueStart(
     A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_L, tqp->RxDescAddr.LowPart);
     A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_H, (ULONG)tqp->RxDescAddr.HighPart);
     A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_NUM_REG, (ULONG)(rx->DescCount / 8u - 1u));
-    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_LEN_REG, A222_BD_SIZE_2048_TYPE);
+    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_LEN_REG, rx->RxBdLenType);
     // Do NOT write RX_RING_HEAD_REG at init: after TQP reset, HW sets FBDNUM = BD_NUM.
+
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
 
     A222EnsureVectorBound(adapter, rx->TqpId);
 
-    // Enable MAC here at PASSIVE_LEVEL before RING_EN_REG = 1 (no DMA occurs until RING_EN_REG = 1).
-    NTSTATUS status = A222SetMacMode(adapter, TRUE);
-    if (!NT_SUCCESS(status)) {
-        A222LogError("EvtRxQueueStart: A222SetMacMode(TRUE) failed: 0x%08lx\n", status);
-        TraceError(
-            TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("A222SetMacMode(TRUE) failed", "Error"),
-            TraceLoggingNTStatus(status, "Status")
-        );
+    // Refcount MAC enable at PASSIVE_LEVEL before RING_EN_REG = 1 (no DMA until RING_EN_REG = 1).
+    if (!rx->Started) {
+        rx->Started = TRUE;
+        if (adapter->ActiveQueueStartCount == 0u || !adapter->MacEnabled) {
+            NTSTATUS status = A222SetMacMode(adapter, TRUE);
+            if (!NT_SUCCESS(status)) {
+                A222LogError("EvtRxQueueStart: A222SetMacMode(TRUE) failed: 0x%08lx\n", status);
+                TraceError(
+                    TraceLoggingPointer(adapter, "Adapter"),
+                    TraceLoggingString("A222SetMacMode(TRUE) failed", "Error"),
+                    TraceLoggingNTStatus(status, "Status")
+                );
+            }
+        }
+        adapter->ActiveQueueStartCount++;
     }
 
-    USHORT txDescCount = A222ComputeTxDescCount(adapter);
     KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    adapter->RxQueues[rx->TqpId] = rx;
+    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+
+    USHORT txDescCount = A222ComputeTxDescCount(adapter);
+    KeAcquireSpinLock(&tqp->Lock, &oldIrql);
     if (!tqp->TxStarted && !tqp->RingEnabled && txDescCount >= A222_MIN_TQP_DESC_NUM) {
         A222ProgramTxRingRegs(adapter, rx->TqpId, txDescCount);
         tqp->TxDescCount = txDescCount;
     }
     tqp->RxDescCount = rx->DescCount;
     tqp->RxStarted = TRUE;
-    if (rx->TqpId == 0u) {
-        adapter->RxQueue0 = rx;
-    }
-    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    KeReleaseSpinLock(&tqp->Lock, oldIrql);
+
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
 
     A222LogInfo(
-        "RX queue %u started: descCount=%u rxPa=0x%016llx\n",
+        "RX queue %u started: descCount=%u rxBuf=%u bdType=%lu rxPa=0x%016llx\n",
         rx->TqpId,
         rx->DescCount,
+        rx->RxBufSize,
+        rx->RxBdLenType,
         (unsigned long long)tqp->RxDescAddr.QuadPart
     );
 }
@@ -909,6 +1349,22 @@ static VOID EvtRxQueueAdvance(
             return;
         }
 
+        // Defensive check: verify all initial fragments meet HW RX BD buffer size before DMA.
+        UINT32 checkIdx = fr->NextIndex;
+        for (USHORT i = 0u; i < rx->DescCount; i++) {
+            const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, checkIdx);
+            if ((ULONG)frag->Capacity < (ULONG)rx->RxBufSize) {
+                A222LogError(
+                    "RX queue %u: fragment capacity %llu < RxBufSize %u; aborting prime\n",
+                    rx->TqpId,
+                    (unsigned long long)frag->Capacity,
+                    rx->RxBufSize
+                );
+                return;
+            }
+            checkIdx = NetRingIncrementIndex(fr, checkIdx);
+        }
+
         for (USHORT i = 0u; i < rx->DescCount; i++) {
             UINT32 fIdx = fr->NextIndex;
             NET_FRAGMENT_LOGICAL_ADDRESS *la =
@@ -929,7 +1385,7 @@ static VOID EvtRxQueueAdvance(
         // Do NOT write RX_RING_HEAD_REG on initial prime: HW already initialized FBDNUM = rx->DescCount.
         KIRQL oldIrql;
         ULONG deferredTx = 0u;
-        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        KeAcquireSpinLock(&tqp->Lock, &oldIrql);
         ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
         A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en | 1u);
         tqp->RingEnabled = TRUE;
@@ -938,9 +1394,9 @@ static VOID EvtRxQueueAdvance(
             A222WriteReg(adapter, tqpOffset + A222_TQP_TX_RING_TAIL_REG, deferredTx);
             tqp->DeferredTxDoorbell = 0u;
         }
-        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
-        A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, TRUE);
+        A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), TRUE);
 
         A222LogInfo(
             "RX queue %u primed (%u BDs) & TQP ring enabled (deferredTx=%lu)\n",
@@ -951,56 +1407,249 @@ static VOID EvtRxQueueAdvance(
         return;
     }
 
-    // Case 2: Steady-state drain — deliver completed RX BDs to NetAdapterCx.
+    // Case 2: Steady-state drain — poll-safe Multi-BD RX Scatter-Gather (1..A222_MAX_RX_BD_PER_PKT).
     while (rx->PostedCount > 0u &&
            pr->BeginIndex != pr->EndIndex &&
            fr->BeginIndex != fr->NextIndex) {
-        A222PacketDesc *d = &tqp->RxDesc[rx->NextToClean];
-        ULONG bdInfo = ReadULongNoFence(&d->rx.BDBaseInfo);
-        if (!hns3_rx_bd_is_valid(bdInfo)) {
+        USHORT maxScan = (rx->PostedCount < A222_MAX_RX_BD_PER_PKT)
+            ? rx->PostedCount
+            : (USHORT)A222_MAX_RX_BD_PER_PKT;
+        USHORT bdCount = 0u;
+        USHORT scanIdx = rx->NextToClean;
+        BOOLEAN incomplete = FALSE;
+        BOOLEAN foundFe = FALSE;
+
+        for (USHORT k = 0u; k < maxScan; k++) {
+            ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.BDBaseInfo);
+            if (!hns3_rx_bd_is_valid(bdInfo)) {
+                incomplete = TRUE;
+                break;
+            }
+            bdCount++;
+            if (hns3_rx_bd_is_fe(bdInfo)) {
+                foundFe = TRUE;
+                break;
+            }
+            scanIdx = hns3_ring_advance(scanIdx, 1u, rx->DescCount);
+        }
+
+        if (incomplete || bdCount == 0u) {
+            // HW has not finished writing all BDs of this packet yet; retry later without advancing.
             break;
         }
 
-        // ARM64 DMA ordering: barrier after observing VLD==1 before reading DMA-written fields.
-        KeMemoryBarrier();
-
-        ULONG l234 = ReadULongNoFence(&d->rx.l234Info);
-        USHORT pktLen = ReadUShortNoFence(&d->rx.pktLen);
-        BOOLEAN fe = hns3_rx_bd_is_fe(bdInfo) ? TRUE : FALSE;
-
-        UINT32 fIdx = fr->BeginIndex;
-        NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
-        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-
-        RtlZeroMemory(pkt, sizeof(*pkt));
-        pkt->FragmentIndex = fIdx;
-        pkt->FragmentCount = 1u;
-
-        USHORT maxLen = (frag->Capacity < A222_RX_BUF_MAX_LEN)
-            ? (USHORT)frag->Capacity
-            : (USHORT)A222_RX_BUF_MAX_LEN;
-
-        if (!rx->DropUntilFe && fe && !hns3_rx_bd_has_error(l234, pktLen, maxLen)) {
-            frag->ValidLength = pktLen;
-            frag->Offset = 0u;
-            pkt->Ignore = 0u;
-        } else {
-            frag->ValidLength = 0u;
-            frag->Offset = 0u;
-            pkt->Ignore = 1u;
-            rx->DropUntilFe = fe ? FALSE : TRUE;
+        if (!foundFe && rx->PostedCount < A222_MAX_RX_BD_PER_PKT) {
+            break;
         }
 
-        fr->BeginIndex = NetRingIncrementIndex(fr, fIdx);
-        pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
-        rx->NextToClean = hns3_ring_advance(rx->NextToClean, 1u, rx->DescCount);
-        rx->PostedCount--;
+        if (NetRingGetRangeCount(fr, fr->BeginIndex, fr->NextIndex) < (UINT32)bdCount ||
+            NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex) < (UINT32)bdCount) {
+            break;
+        }
+
+        // ARM64 DMA ordering: barrier after observing VLD==1 on all bdCount BDs
+        // before reading DMA-written fields and packet payload.
+        KeMemoryBarrier();
+
+        USHORT bdSizes[A222_MAX_RX_BD_PER_PKT] = { 0 };
+        USHORT curIdx = rx->NextToClean;
+        USHORT lastIdx = curIdx;
+        BOOLEAN fragCapOk = TRUE;
+
+        for (USHORT k = 0u; k < bdCount; k++) {
+            bdSizes[k] = ReadUShortNoFence(&tqp->RxDesc[curIdx].rx.size);
+            UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
+            const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+            if ((ULONG)bdSizes[k] > (ULONG)frag->Capacity) {
+                fragCapOk = FALSE;
+            }
+            lastIdx = curIdx;
+            curIdx = hns3_ring_advance(curIdx, 1u, rx->DescCount);
+        }
+
+        A222PacketDesc *lastDesc = &tqp->RxDesc[lastIdx];
+        ULONG lastBdInfo = ReadULongNoFence(&lastDesc->rx.BDBaseInfo);
+        ULONG l234 = ReadULongNoFence(&lastDesc->rx.l234Info);
+        USHORT pktLen = ReadUShortNoFence(&lastDesc->rx.pktLen);
+        ULONG rssHash = ReadULongNoFence(&lastDesc->rx.rssHash);
+        ULONG olInfo = ReadULongNoFence(&lastDesc->rx.olInfo);
+
+        NET_FRAGMENT *firstFrag = NetRingGetFragmentAtIndex(fr, fr->BeginIndex);
+        ULONG maxFrameAllowed = adapter->MtuSize + ETH_LENGTH_OF_HEADER + 8u;
+        if (maxFrameAllowed > (ULONG)firstFrag->Capacity) {
+            maxFrameAllowed = (ULONG)firstFrag->Capacity;
+        }
+        if (maxFrameAllowed > 0xFFFFu) {
+            maxFrameAllowed = 0xFFFFu;
+        }
+        USHORT maxTotalLen = (USHORT)maxFrameAllowed;
+
+        BOOLEAN packetValid = (
+            foundFe &&
+            !rx->DropUntilFe &&
+            fragCapOk &&
+            !hns3_rx_bd_has_error(l234, pktLen, maxTotalLen) &&
+            hns3_rx_validate_sg_lengths(bdSizes, bdCount, pktLen, rx->RxBufSize, maxTotalLen))
+            ? TRUE : FALSE;
+
+        // Under NetRxFragmentBufferAttachmentModeSystem, NetAdapterCx pre-allocates
+        // each fragment >= MaximumFrameSize and expects 1:1 packet-to-fragment attachment.
+        // Coalesce multi-BD (>4KB jumbo) tail fragments into fragment 0 and emit ignored
+        // 1-fragment packets for trailing BDs so packet/fragment rings stay strictly 1:1.
+        if (packetValid && bdCount > 1u) {
+            if (!rx->VirtualAddressExt.Enabled || (ULONG)firstFrag->Capacity < (ULONG)pktLen) {
+                packetValid = FALSE;
+            } else {
+                NET_FRAGMENT_VIRTUAL_ADDRESS *f0Va =
+                    NetExtensionGetFragmentVirtualAddress(&rx->VirtualAddressExt, fr->BeginIndex);
+                if (f0Va == NULL || f0Va->VirtualAddress == NULL) {
+                    packetValid = FALSE;
+                } else {
+                    PUCHAR dstBase = (PUCHAR)f0Va->VirtualAddress;
+                    ULONG dstOff = (ULONG)bdSizes[0];
+                    for (USHORT k = 1u; k < bdCount; k++) {
+                        UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
+                        const NET_FRAGMENT_VIRTUAL_ADDRESS *fkVa =
+                            NetExtensionGetFragmentVirtualAddress(&rx->VirtualAddressExt, fIdx);
+                        if (fkVa == NULL || fkVa->VirtualAddress == NULL) {
+                            packetValid = FALSE;
+                            break;
+                        }
+                        RtlCopyMemory(dstBase + dstOff, fkVa->VirtualAddress, bdSizes[k]);
+                        dstOff += (ULONG)bdSizes[k];
+                    }
+                }
+            }
+        }
+
+        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+        RtlZeroMemory(pkt, sizeof(*pkt));
+        pkt->FragmentIndex = fr->BeginIndex;
+        pkt->FragmentCount = 1u;
+
+        if (packetValid) {
+            firstFrag->ValidLength = pktLen;
+            firstFrag->Offset = 0u;
+            pkt->Ignore = 0u;
+            pkt->Layout.Layer2Type = NetPacketLayer2TypeEthernet;
+
+            for (USHORT k = 1u; k < bdCount; k++) {
+                UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
+                UINT32 pIdx = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)k);
+                NET_FRAGMENT *tailFrag = NetRingGetFragmentAtIndex(fr, fIdx);
+                NET_PACKET *tailPkt = NetRingGetPacketAtIndex(pr, pIdx);
+                tailFrag->ValidLength = 0u;
+                tailFrag->Offset = 0u;
+                RtlZeroMemory(tailPkt, sizeof(*tailPkt));
+                tailPkt->FragmentIndex = fIdx;
+                tailPkt->FragmentCount = 1u;
+                tailPkt->Ignore = 1u;
+            }
+
+            hns3_rx_csum_result_t csumRes;
+            hns3_rx_csum_eval(
+                lastBdInfo,
+                l234,
+                olInfo,
+                ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled) ? HNS3_TRUE : HNS3_FALSE,
+                ReadBooleanNoFence(&adapter->RxCsumTcpEnabled) ? HNS3_TRUE : HNS3_FALSE,
+                ReadBooleanNoFence(&adapter->RxCsumUdpEnabled) ? HNS3_TRUE : HNS3_FALSE,
+                &csumRes
+            );
+
+            // Populate Layer3Type & Layer4Type so NetAdapterCx maps NET_PACKET_CHECKSUM
+            // into NDIS receive checksum offload info.
+            switch (csumRes.l3_id) {
+            case HNS3_RX_L3_IPV4:
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4NoOptions;
+                break;
+            case HNS3_RX_L3_IPV4_OPT:
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4WithOptions;
+                break;
+            case HNS3_RX_L3_IPV6:
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv6NoExtensions;
+                break;
+            case HNS3_RX_L3_IPV6_EXT:
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv6WithExtensions;
+                break;
+            default:
+                pkt->Layout.Layer3Type = NetPacketLayer3TypeUnspecified;
+                break;
+            }
+
+            if (pkt->Layout.Layer3Type != NetPacketLayer3TypeUnspecified) {
+                if (csumRes.is_frag) {
+                    pkt->Layout.Layer4Type = NetPacketLayer4TypeIPFragment;
+                } else if (csumRes.l4_id == HNS3_RX_L4_TCP) {
+                    pkt->Layout.Layer4Type = NetPacketLayer4TypeTcp;
+                } else if (csumRes.l4_id == HNS3_RX_L4_UDP) {
+                    pkt->Layout.Layer4Type = NetPacketLayer4TypeUdp;
+                } else {
+                    pkt->Layout.Layer4Type = NetPacketLayer4TypeUnspecified;
+                }
+            }
+
+            if (rx->ChecksumExt.Enabled) {
+                NET_PACKET_CHECKSUM *pktCsum =
+                    NetExtensionGetPacketChecksum(&rx->ChecksumExt, pr->BeginIndex);
+                RtlZeroMemory(pktCsum, sizeof(*pktCsum));
+                pktCsum->Layer2 = NetPacketRxChecksumEvaluationNotChecked;
+                pktCsum->Layer3 = (UINT8)(csumRes.l3_eval & 0x3u);
+                pktCsum->Layer4 = (UINT8)(csumRes.l4_eval & 0x3u);
+            }
+
+            if (rx->HashExt.Enabled) {
+                NET_PACKET_HASH *pktHash =
+                    NetExtensionGetPacketHash(&rx->HashExt, pr->BeginIndex);
+                RtlZeroMemory(pktHash, sizeof(*pktHash));
+                if (ReadBooleanNoFence(&adapter->RssEnabled)) {
+                    UINT16 protoType = hns3_rx_hash_protocol_type(
+                        l234,
+                        ReadULongNoFence(&adapter->RssProtocolType)
+                    );
+                    pktHash->ProtocolType = protoType;
+                    pktHash->HashValue = (protoType != NetPacketHashProtocolTypeNone) ? rssHash : 0u;
+                } else {
+                    pktHash->ProtocolType = NetPacketHashProtocolTypeNone;
+                    pktHash->HashValue = 0u;
+                }
+            }
+        } else {
+            for (USHORT k = 0u; k < bdCount; k++) {
+                UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
+                UINT32 pIdx = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)k);
+                NET_FRAGMENT *dropFrag = NetRingGetFragmentAtIndex(fr, fIdx);
+                NET_PACKET *dropPkt = NetRingGetPacketAtIndex(pr, pIdx);
+                dropFrag->ValidLength = 0u;
+                dropFrag->Offset = 0u;
+                RtlZeroMemory(dropPkt, sizeof(*dropPkt));
+                dropPkt->FragmentIndex = fIdx;
+                dropPkt->FragmentCount = 1u;
+                dropPkt->Ignore = 1u;
+            }
+            rx->DropUntilFe = foundFe ? FALSE : TRUE;
+        }
+
+        fr->BeginIndex = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)bdCount);
+        pr->BeginIndex = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)bdCount);
+        rx->NextToClean = hns3_ring_advance(rx->NextToClean, bdCount, rx->DescCount);
+        rx->PostedCount = (USHORT)(rx->PostedCount - bdCount);
     }
 
     // Case 3: Steady-state refill — post fresh fragments & ring incremental RX_RING_HEAD_REG.
     ULONG refilled = 0u;
     while (rx->PostedCount < rx->DescCount && fr->NextIndex != fr->EndIndex) {
         UINT32 fIdx = fr->NextIndex;
+        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+        if ((ULONG)frag->Capacity < (ULONG)rx->RxBufSize) {
+            A222LogError(
+                "RX queue %u: refill fragment capacity %llu < RxBufSize %u\n",
+                rx->TqpId,
+                (unsigned long long)frag->Capacity,
+                rx->RxBufSize
+            );
+            break;
+        }
         NET_FRAGMENT_LOGICAL_ADDRESS *la =
             NetExtensionGetFragmentLogicalAddress(&rx->LogicalAddressExt, fIdx);
         A222PacketDesc *d = &tqp->RxDesc[rx->NextToUse];
@@ -1030,15 +1679,45 @@ static VOID EvtRxQueueSetNotificationEnabled(
     InterlockedExchange(&rx->NotificationArmed, notificationEnabled ? 1 : 0);
     if (notificationEnabled) {
         A222_ADAPTER *adapter = rx->Adapter;
-        A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, TRUE);
+        A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), TRUE);
         KeMemoryBarrier();
 
-        // Re-check RX descriptor after unmasking to close shared-vector lost-IRQ race.
+        // Re-check RX descriptor ring after unmasking to close lost-IRQ races.
+        // Guard against packet/fragment ring exhaustion so we do not livelock when
+        // NetAdapterCx has fewer than bdCount free packet slots available.
         if (rx->Primed && rx->PostedCount > 0u && adapter->TQPs != NULL) {
             A222TQP *tqp = &adapter->TQPs[rx->TqpId];
-            ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[rx->NextToClean].rx.BDBaseInfo);
-            if (hns3_rx_bd_is_valid(bdInfo)) {
-                A222RxQueueNotify(rx);
+            const NET_RING *pr = NetRingCollectionGetPacketRing(rx->Rings);
+            const NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
+            UINT32 availPkts = NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex);
+            UINT32 availFrags = NetRingGetRangeCount(fr, fr->BeginIndex, fr->NextIndex);
+
+            if (availPkts > 0u && availFrags > 0u) {
+                USHORT maxScan = (rx->PostedCount < A222_MAX_RX_BD_PER_PKT)
+                    ? rx->PostedCount
+                    : (USHORT)A222_MAX_RX_BD_PER_PKT;
+                USHORT scanIdx = rx->NextToClean;
+                USHORT bdCount = 0u;
+                BOOLEAN ready = FALSE;
+
+                for (USHORT k = 0u; k < maxScan; k++) {
+                    ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.BDBaseInfo);
+                    if (!hns3_rx_bd_is_valid(bdInfo)) {
+                        break;
+                    }
+                    bdCount++;
+                    if (hns3_rx_bd_is_fe(bdInfo) || (k + 1u == A222_MAX_RX_BD_PER_PKT)) {
+                        if (availPkts >= (UINT32)bdCount && availFrags >= (UINT32)bdCount) {
+                            ready = TRUE;
+                        }
+                        break;
+                    }
+                    scanIdx = hns3_ring_advance(scanIdx, 1u, rx->DescCount);
+                }
+
+                if (ready) {
+                    A222RxQueueNotify(rx);
+                }
             }
         }
     }
@@ -1089,6 +1768,7 @@ static VOID EvtRxQueueStop(
     ULONG tqpOffset = A222TqpRegOffset(rx->TqpId);
     KIRQL oldIrql;
     BOOLEAN txStillStarted;
+    BOOLEAN needMacDisable = FALSE;
 
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -1097,24 +1777,34 @@ static VOID EvtRxQueueStop(
 
     InterlockedExchange(&rx->NotificationArmed, 0);
 
+    // Clear queue pointer before flushing DPCs to prevent DPC UAF on shared TQP vector.
     KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
-    if (adapter->ConfRegBase != NULL) {
-        ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
-        if ((en & 1u) != 0u) {
-            A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en & ~1u);
-            (VOID)A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
-        }
+    if (adapter->RxQueues[rx->TqpId] == rx) {
+        adapter->RxQueues[rx->TqpId] = NULL;
     }
-    tqp->RingEnabled = FALSE;
-    tqp->RxStarted = FALSE;
-    tqp->DeferredTxDoorbell = 0u;
-    if (rx->TqpId == 0u && adapter->RxQueue0 == rx) {
-        adapter->RxQueue0 = NULL;
-    }
-    txStillStarted = tqp->TxStarted;
     KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
 
-    A222SetDataVectorMask(adapter, A222_DATA_VECTOR_ID, FALSE);
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+
+    KeAcquireSpinLock(&tqp->Lock, &oldIrql);
+    tqp->RxStarted = FALSE;
+    tqp->DeferredTxDoorbell = 0u;
+    txStillStarted = tqp->TxStarted;
+    if (!txStillStarted) {
+        if (adapter->ConfRegBase != NULL) {
+            ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
+            if ((en & 1u) != 0u) {
+                A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en & ~1u);
+                (VOID)A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
+            }
+        }
+        tqp->RingEnabled = FALSE;
+    }
+    KeReleaseSpinLock(&tqp->Lock, oldIrql);
+
+    if (!txStillStarted) {
+        A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), FALSE);
+    }
     KeFlushQueuedDpcs();
 
     rx->NextToUse = 0u;
@@ -1123,16 +1813,35 @@ static VOID EvtRxQueueStop(
     rx->Primed = FALSE;
     rx->DropUntilFe = FALSE;
 
-    if (!txStillStarted) {
+    if (rx->Started) {
+        rx->Started = FALSE;
+        if (adapter->ActiveQueueStartCount > 0u) {
+            adapter->ActiveQueueStartCount--;
+        }
+        if (adapter->ActiveQueueStartCount == 0u) {
+            needMacDisable = TRUE;
+        }
+    }
+
+    if (needMacDisable) {
         NTSTATUS status = A222SetMacMode(adapter, FALSE);
         if (!NT_SUCCESS(status)) {
             A222LogError("EvtRxQueueStop: A222SetMacMode(FALSE) failed: 0x%08lx\n", status);
         }
+    }
+
+    if (!txStillStarted) {
         A222FinalizeTqpTeardown(adapter, rx->TqpId);
     }
 
-    A222LogInfo("RX queue %u stopped (txStillStarted=%u)\n",
-        rx->TqpId, txStillStarted ? 1u : 0u);
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+    A222LogInfo(
+        "RX queue %u stopped (txStillStarted=%u needMacDisable=%u)\n",
+        rx->TqpId,
+        txStillStarted ? 1u : 0u,
+        needMacDisable ? 1u : 0u
+    );
 }
 
 _Use_decl_annotations_
@@ -1142,18 +1851,18 @@ static VOID EvtRxQueueCleanup(
     NETPACKETQUEUE queue = (NETPACKETQUEUE)object;
     A222_RX_QUEUE *rx = A222GetRxQueueContext(queue);
 
-    if (rx->Adapter != NULL && rx->TqpId == 0u) {
+    if (rx->Adapter != NULL && rx->TqpId < A222_MAX_QUEUES) {
         KIRQL oldIrql;
         KeAcquireSpinLock(&rx->Adapter->RingStateLock, &oldIrql);
-        if (rx->Adapter->RxQueue0 == rx) {
-            rx->Adapter->RxQueue0 = NULL;
+        if (rx->Adapter->RxQueues[rx->TqpId] == rx) {
+            rx->Adapter->RxQueues[rx->TqpId] = NULL;
         }
         KeReleaseSpinLock(&rx->Adapter->RingStateLock, oldIrql);
     }
 }
 
 /* ============================================================================
- * DPC Notification Helpers
+ * DPC Notification & Query Helpers
  * ============================================================================ */
 
 _Use_decl_annotations_
@@ -1172,4 +1881,12 @@ VOID A222RxQueueNotify(
     if (rxQueue != NULL && InterlockedExchange(&rxQueue->NotificationArmed, 0) != 0) {
         NetRxQueueNotifyMoreReceivedPacketsAvailable(rxQueue->Queue);
     }
+}
+
+_Use_decl_annotations_
+USHORT A222RxQueueGetTqpId(
+    NETPACKETQUEUE queue
+) {
+    A222_RX_QUEUE *rx = A222GetRxQueueContext(queue);
+    return rx->TqpId;
 }

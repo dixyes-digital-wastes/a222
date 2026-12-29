@@ -540,8 +540,40 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt8(adapter->Config.VLANFilteringCapability, "VLANFilteringCapability")
         );
         adapter->CurrentAddress = adapter->Config.MACAddress;
+
+        // Compute power-of-2 ActiveQueueCount bounded by TQPNum, PFRSSSizeMax,
+        // A222_MAX_QUEUES, and available data MSI-X vectors (ActiveInterruptCount - 1).
+        ULONG maxQueues = adapter->TQPNum;
+        if (maxQueues > A222_MAX_QUEUES) {
+            maxQueues = A222_MAX_QUEUES;
+        }
+        if (adapter->ActiveInterruptCount > 1u) {
+            ULONG maxDataVecs = adapter->ActiveInterruptCount - 1u;
+            if (maxQueues > maxDataVecs) {
+                maxQueues = maxDataVecs;
+            }
+        } else {
+            maxQueues = 1u;
+        }
+        if (adapter->NICMSICount > 1u && maxQueues > (ULONG)(adapter->NICMSICount - 1u)) {
+            maxQueues = (ULONG)(adapter->NICMSICount - 1u);
+        }
+        if (adapter->Config.PFRSSSizeMax > 0u && maxQueues > adapter->Config.PFRSSSizeMax) {
+            maxQueues = adapter->Config.PFRSSSizeMax;
+        }
+        // Round down to a power of 2 (required by NetAdapterCx RSS NumberOfQueues).
+        USHORT activeQ = 1u;
+        while ((ULONG)(activeQ << 1) <= maxQueues) {
+            activeQ = (USHORT)(activeQ << 1);
+        }
+        adapter->ActiveQueueCount = activeQ;
+        adapter->RssSupported = (activeQ > 1u) ? TRUE : FALSE;
+        adapter->MtuSize = A222_DEFAULT_MTU;
+        adapter->RxBufSize = A222_RX_BUF_SIZE_2K;
+        adapter->RxBdLenType = A222_BD_SIZE_2048_TYPE;
+
         A222LogInfo(
-            "Config: MAC=%02x:%02x:%02x:%02x:%02x:%02x Media=%u SpeedAbility=0x%04x TQPNum=%u TQPDesc=%u RxBuf=%u\n",
+            "Config: MAC=%02x:%02x:%02x:%02x:%02x:%02x Media=%u SpeedAbility=0x%04x TQPNum=%u ActiveQ=%u TQPDesc=%u RxBuf=%u\n",
             adapter->Config.MACAddress.Address[0],
             adapter->Config.MACAddress.Address[1],
             adapter->Config.MACAddress.Address[2],
@@ -551,6 +583,7 @@ static NTSTATUS InitializeHardware(
             adapter->Config.MediaType,
             adapter->Config.SpeedAbility,
             adapter->TQPNum,
+            adapter->ActiveQueueCount,
             adapter->Config.TQPDescNum,
             adapter->Config.RxBufSize
         );

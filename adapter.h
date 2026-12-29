@@ -53,13 +53,43 @@ typedef struct _A222_ADAPTER
     // Handle to Tx and Rx Queues
     A222TQP *TQPs;
     KSPIN_LOCK RingStateLock;
-    A222_TX_QUEUE *TxQueue0;
-    A222_RX_QUEUE *RxQueue0;
+    KMUTEX MacStateLock;
+    A222_TX_QUEUE *TxQueues[A222_MAX_QUEUES];
+    A222_RX_QUEUE *RxQueues[A222_MAX_QUEUES];
+    USHORT ActiveQueueCount;
+    ULONG ActiveQueueStartCount;
 
     // interrupts (index 0 = misc vector, index 1..N = data vectors)
     A222_INTERRUPT *Interrupts[A222_MAX_INTERRUPTS];
     ULONG ActiveInterruptCount;
     ULONG InterruptCount;
+
+    // MTU & RX buffer geometry
+    ULONG MtuSize;
+    USHORT RxBufSize;
+    ULONG RxBdLenType;
+
+    // Offload runtime state (written at PASSIVE_LEVEL, read in datapath)
+    volatile BOOLEAN TxCsumIPv4Enabled;
+    volatile BOOLEAN TxCsumTcpEnabled;
+    volatile BOOLEAN TxCsumUdpEnabled;
+    volatile BOOLEAN RxCsumIPv4Enabled;
+    volatile BOOLEAN RxCsumTcpEnabled;
+    volatile BOOLEAN RxCsumUdpEnabled;
+
+    // RSS state
+    BOOLEAN RssSupported;
+    BOOLEAN RssIndirInitialized;
+    volatile BOOLEAN RssEnabled;
+    volatile ULONG RssProtocolType;
+    BYTE RssKey[A222_RSS_KEY_SIZE];
+    USHORT RssIndirTable[A222_RSS_INDIR_TABLE_SIZE];
+    USHORT RssIndirScratch[A222_RSS_INDIR_TABLE_SIZE];
+
+    // Multicast MAC table shadow state (PF vport 0)
+    BYTE McAddrList[A222_MAX_MULTICAST_ADDRESSES][6];
+    ULONG McAddrCount;
+    BOOLEAN McTableOverflow;
 
     // configuration
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;

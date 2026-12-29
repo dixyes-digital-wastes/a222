@@ -5,12 +5,12 @@
 #include "queue.h"
 #include "trace.h"
 
-#define A222_STAGE2_MAX_VECTORS 2u
+#define A222_MAX_ACTIVE_VECTORS (1u + A222_MAX_QUEUES)
 #define A222_MAX_DATA_VECTOR_ID 64u
 #define A222_VECTOR0_PTP_INT_BIT (1u << 0)
 
-C_ASSERT(A222_STAGE2_MAX_VECTORS >= A222_MIN_VECTOR_NUM);
-C_ASSERT(A222_STAGE2_MAX_VECTORS <= A222_MAX_INTERRUPTS);
+C_ASSERT(A222_MAX_ACTIVE_VECTORS >= A222_MIN_VECTOR_NUM);
+C_ASSERT(A222_MAX_ACTIVE_VECTORS <= A222_MAX_INTERRUPTS);
 
 static EVT_WDF_INTERRUPT_ISR EvtMiscInterruptIsr;
 static EVT_WDF_INTERRUPT_DPC EvtMiscInterruptDpc;
@@ -100,13 +100,24 @@ static VOID EvtDataInterruptDpc(
         return;
     }
 
-    // Vector 1 services TQP 0 (TX and RX). Leave the hardware vector masked;
-    // NetAdapterCx re-arms notification via EvtSetNotificationEnabled when its
-    // polling loop finishes draining packets.
-    if (interrupt->VectorId == 1u) {
-        A222TxQueueNotify(adapter->TxQueue0);
-        A222RxQueueNotify(adapter->RxQueue0);
+    if (interrupt->VectorId < 1u || interrupt->VectorId > A222_MAX_QUEUES) {
+        return;
     }
+
+    ULONG qIdx = interrupt->VectorId - 1u;
+    A222_TX_QUEUE *tx = NULL;
+    A222_RX_QUEUE *rx = NULL;
+
+    KeAcquireSpinLockAtDpcLevel(&adapter->RingStateLock);
+    tx = adapter->TxQueues[qIdx];
+    rx = adapter->RxQueues[qIdx];
+    KeReleaseSpinLockFromDpcLevel(&adapter->RingStateLock);
+
+    // Vector V = q + 1 services TQP q (TX and RX). Leave the hardware vector
+    // masked; NetAdapterCx re-arms notification via EvtSetNotificationEnabled
+    // when its polling loop finishes draining packets.
+    A222TxQueueNotify(tx);
+    A222RxQueueNotify(rx);
 }
 
 _Use_decl_annotations_
@@ -116,7 +127,9 @@ NTSTATUS A222CreateInterrupts(
     WDFCMRESLIST resourcesTranslated
 ) {
     NTSTATUS status = STATUS_SUCCESS;
-    const ULONG maxVectors = A222_STAGE2_MAX_VECTORS;
+    ULONG maxVectors = (adapter->InterruptCount < A222_MAX_ACTIVE_VECTORS)
+        ? adapter->InterruptCount
+        : A222_MAX_ACTIVE_VECTORS;
 
     TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -124,7 +137,7 @@ NTSTATUS A222CreateInterrupts(
         TraceLoggingPointer(resourcesTranslated, "ResourcesTranslated")
     );
 
-    if (adapter->ActiveInterruptCount >= maxVectors) {
+    if (maxVectors >= A222_MIN_VECTOR_NUM && adapter->ActiveInterruptCount >= maxVectors) {
         A222LogInfo(
             "Interrupts already created: ActiveInterruptCount=%lu InterruptCount=%lu\n",
             adapter->ActiveInterruptCount,
@@ -293,7 +306,12 @@ VOID A222SetDataVectorMask(
         return;
     }
 
-    A222WriteReg(adapter, A222DataVectorRegBase(vectorId), enable ? 1u : 0u);
+    ULONG reg = A222DataVectorRegBase(vectorId);
+    A222WriteReg(adapter, reg, enable ? 1u : 0u);
+    if (!enable) {
+        // Flush posted PCIe MMIO write so vector mask is visible before KeFlushQueuedDpcs.
+        (VOID)A222ReadReg(adapter, reg);
+    }
 }
 
 _Use_decl_annotations_

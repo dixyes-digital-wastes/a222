@@ -16,3 +16,4 @@ NTSTATUS A222CreateRxQueue(
 
 VOID A222TxQueueNotify(_In_opt_ A222_TX_QUEUE *txQueue);
 VOID A222RxQueueNotify(_In_opt_ A222_RX_QUEUE *rxQueue);
+USHORT A222RxQueueGetTqpId(_In_ NETPACKETQUEUE queue);
