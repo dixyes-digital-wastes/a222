@@ -1,0 +1,661 @@
+#ifndef HNS3_PROTO_H
+#define HNS3_PROTO_H
+
+#ifdef _KERNEL_MODE
+/* WDK kernel mode provides fixed-width types and Rtl* memory helpers via <ntddk.h>;
+ * avoid MSVC user-mode <stdint.h>/<stdbool.h> which pull in vcruntime.h and conflict with km/crt/crtdefs.h. */
+typedef UINT8   uint8_t;
+typedef UINT16  uint16_t;
+typedef UINT32  uint32_t;
+typedef UINT64  uint64_t;
+typedef BOOLEAN hns3_bool_t;
+#define HNS3_TRUE  ((hns3_bool_t)1)
+#define HNS3_FALSE ((hns3_bool_t)0)
+#define HNS3_MEMCPY(dst, src, len) RtlCopyMemory((dst), (src), (len))
+#define HNS3_MEMZERO(dst, len)     RtlZeroMemory((dst), (len))
+#else
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef bool hns3_bool_t;
+#define HNS3_TRUE  true
+#define HNS3_FALSE false
+#define HNS3_MEMCPY(dst, src, len) memcpy((dst), (src), (len))
+#define HNS3_MEMZERO(dst, len)     memset((dst), 0, (len))
+#endif
+
+#if defined(__cplusplus)
+#define HNS3_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define HNS3_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
+#else
+#define HNS3_STATIC_ASSERT_JOIN2(a, b) a##b
+#define HNS3_STATIC_ASSERT_JOIN(a, b) HNS3_STATIC_ASSERT_JOIN2(a, b)
+#define HNS3_STATIC_ASSERT(cond, msg) \
+    typedef char HNS3_STATIC_ASSERT_JOIN(hns3_static_assert_line_, __LINE__)[(cond) ? 1 : -1]
+#endif
+
+#define HNS3_CMQ_DESC_NUM 1024u
+#define HNS3_CMD_FLAG_NEXT (1u << 2)
+
+#define HNS3_MAC_SPEED_1G_BIT          (1u << 0)
+#define HNS3_MAC_SPEED_10G_BIT         (1u << 1)
+#define HNS3_MAC_SPEED_25G_BIT         (1u << 2)
+#define HNS3_MAC_SPEED_50G_R2_BIT      (1u << 3)
+#define HNS3_MAC_SPEED_100G_R4_BIT     (1u << 4)
+#define HNS3_MAC_SPEED_40G_BIT         (1u << 5)
+#define HNS3_MAC_SPEED_100M_BIT        (1u << 6)
+#define HNS3_MAC_SPEED_10M_BIT         (1u << 7)
+#define HNS3_MAC_SPEED_200G_R4_EXT_BIT (1u << 8)
+#define HNS3_MAC_SPEED_50G_R1_BIT      (1u << 9)
+#define HNS3_MAC_SPEED_100G_R2_BIT     (1u << 10)
+#define HNS3_MAC_SPEED_200G_R4_BIT     (1u << 11)
+
+#pragma pack(push, 1)
+
+typedef struct hns3_cmd_desc {
+    uint16_t opcode;
+    uint16_t flags;
+    uint16_t ret;
+    uint16_t reserved;
+    uint32_t data[6];
+} hns3_cmd_desc_t;
+
+typedef struct hns3_cfg_param_raw {
+    uint8_t vmdq_vport_num;
+    uint8_t tc_count;
+    uint16_t tqp_desc_num;
+    uint8_t phy_address;
+    uint8_t media_type;
+    uint16_t rx_buf_size;
+    uint8_t mac_addr[6];
+    uint8_t default_speed;
+    uint8_t vf_rss_size_max;
+    uint32_t numa_node_map;
+    uint8_t speed_ability;
+    uint8_t vlan_and_ext_speed;
+    uint16_t umv_space;
+    uint16_t pf_rss_and_tx_spare;
+    uint16_t reserved1;
+    uint32_t reserved2;
+} hns3_cfg_param_raw_t;
+
+#pragma pack(pop)
+
+HNS3_STATIC_ASSERT(sizeof(hns3_cmd_desc_t) == 32, "hns3_cmd_desc_t must be 32 bytes");
+HNS3_STATIC_ASSERT(sizeof(hns3_cfg_param_raw_t) == 32, "hns3_cfg_param_raw_t must be 32 bytes");
+
+typedef struct hns3_parsed_cfg {
+    uint8_t mac_addr[6];
+    uint32_t numa_node_map;
+    uint32_t vf_rss_size_max;
+    uint32_t pf_rss_size_max;
+    uint32_t tx_spare_buf_size;
+    uint16_t tqp_desc_num;
+    uint16_t rx_buf_size;
+    uint16_t umv_space;
+    uint16_t speed_ability;
+    uint8_t tc_count;
+    uint8_t phy_address;
+    uint8_t default_speed;
+    uint8_t media_type;
+    uint8_t vlan_filtering_cap;
+} hns3_parsed_cfg_t;
+
+static inline uint16_t hns3_csq_next_index(
+    uint16_t cur,
+    uint16_t count,
+    uint16_t ring_size
+) {
+    if (ring_size == 0u) {
+        return 0u;
+    }
+    return (uint16_t)(((uint32_t)cur + (uint32_t)count) % (uint32_t)ring_size);
+}
+
+static inline hns3_bool_t hns3_csq_copy_in(
+    hns3_cmd_desc_t *ring,
+    uint16_t ring_size,
+    uint16_t start,
+    const hns3_cmd_desc_t *src,
+    uint16_t count,
+    uint16_t *new_ntu
+) {
+    if (ring == NULL || src == NULL || new_ntu == NULL ||
+        ring_size == 0u || start >= ring_size ||
+        count == 0u || count > ring_size) {
+        return HNS3_FALSE;
+    }
+
+    uint32_t tail_space = (uint32_t)ring_size - (uint32_t)start;
+    if ((uint32_t)count <= tail_space) {
+        HNS3_MEMCPY(&ring[start], src, (size_t)count * sizeof(hns3_cmd_desc_t));
+    } else {
+        uint32_t second_chunk = (uint32_t)count - tail_space;
+        HNS3_MEMCPY(&ring[start], src, (size_t)tail_space * sizeof(hns3_cmd_desc_t));
+        HNS3_MEMCPY(&ring[0], &src[tail_space], (size_t)second_chunk * sizeof(hns3_cmd_desc_t));
+    }
+
+    *new_ntu = hns3_csq_next_index(start, count, ring_size);
+    return HNS3_TRUE;
+}
+
+static inline hns3_bool_t hns3_csq_copy_out(
+    const hns3_cmd_desc_t *ring,
+    uint16_t ring_size,
+    uint16_t start,
+    hns3_cmd_desc_t *dst,
+    uint16_t count
+) {
+    if (ring == NULL || dst == NULL ||
+        ring_size == 0u || start >= ring_size ||
+        count == 0u || count > ring_size) {
+        return HNS3_FALSE;
+    }
+
+    uint32_t tail_space = (uint32_t)ring_size - (uint32_t)start;
+    if ((uint32_t)count <= tail_space) {
+        HNS3_MEMCPY(dst, &ring[start], (size_t)count * sizeof(hns3_cmd_desc_t));
+    } else {
+        uint32_t second_chunk = (uint32_t)count - tail_space;
+        HNS3_MEMCPY(dst, &ring[start], (size_t)tail_space * sizeof(hns3_cmd_desc_t));
+        HNS3_MEMCPY(&dst[tail_space], &ring[0], (size_t)second_chunk * sizeof(hns3_cmd_desc_t));
+    }
+
+    return HNS3_TRUE;
+}
+
+static inline uint16_t hns3_csq_check_retval(
+    const hns3_cmd_desc_t *descs,
+    uint16_t count,
+    hns3_bool_t is_chained,
+    uint16_t *error_index
+) {
+    if (descs == NULL || count == 0u) {
+        return 0u;
+    }
+    if (is_chained) {
+        /* For chained multi-descriptor commands (NEXT set before send), IMP firmware
+         * overwrites intermediate desc flags/retval (e.g. ret=4) and reports the
+         * final command status in the last descriptor (matching hclge_comm_cmd.c). */
+        uint16_t last = (uint16_t)(count - 1u);
+        if (descs[last].ret != 0u) {
+            if (error_index != NULL) {
+                *error_index = last;
+            }
+            return descs[last].ret;
+        }
+        return 0u;
+    }
+    for (uint16_t i = 0u; i < count; i++) {
+        if (descs[i].ret != 0u) {
+            if (error_index != NULL) {
+                *error_index = i;
+            }
+            return descs[i].ret;
+        }
+    }
+    return 0u;
+}
+
+static inline uint16_t hns3_csq_first_error(
+    const hns3_cmd_desc_t *descs,
+    uint16_t count,
+    uint16_t *error_index
+) {
+    hns3_bool_t is_chained = (descs != NULL && count > 1u &&
+                              (descs[0].flags & HNS3_CMD_FLAG_NEXT) != 0u)
+                                 ? HNS3_TRUE
+                                 : HNS3_FALSE;
+    return hns3_csq_check_retval(descs, count, is_chained, error_index);
+}
+
+static inline void hns3_parse_cfg_param(
+    const uint32_t desc0_data[6],
+    const uint32_t desc1_data[6],
+    hns3_parsed_cfg_t *out
+) {
+    if (desc0_data == NULL || desc1_data == NULL || out == NULL) {
+        return;
+    }
+
+    hns3_cfg_param_raw_t raw;
+    uint8_t raw_bytes[sizeof(hns3_cfg_param_raw_t)];
+    HNS3_MEMCPY(raw_bytes, &desc0_data[2], 16u);
+    HNS3_MEMCPY(raw_bytes + 16u, &desc1_data[2], 16u);
+    HNS3_MEMCPY(&raw, raw_bytes, sizeof(raw));
+
+    uint8_t vlan_cap = (uint8_t)(raw.vlan_and_ext_speed & 0x03u);
+    uint8_t ext_speed = (uint8_t)((raw.vlan_and_ext_speed >> 2) & 0x3Fu);
+    uint16_t pf_rss_shift = (uint16_t)(raw.pf_rss_and_tx_spare & 0x0Fu);
+    uint16_t tx_spare_4k = (uint16_t)((raw.pf_rss_and_tx_spare >> 4) & 0x0FFFu);
+
+    HNS3_MEMZERO(out, sizeof(*out));
+    HNS3_MEMCPY(out->mac_addr, raw.mac_addr, sizeof(out->mac_addr));
+    out->numa_node_map = raw.numa_node_map;
+    out->vf_rss_size_max = (uint32_t)raw.vf_rss_size_max;
+    out->pf_rss_size_max = pf_rss_shift != 0u ? (1u << pf_rss_shift) : (uint32_t)raw.vf_rss_size_max;
+    out->tx_spare_buf_size = (uint32_t)tx_spare_4k * 4096u;
+    out->tqp_desc_num = raw.tqp_desc_num;
+    out->rx_buf_size = raw.rx_buf_size;
+    out->umv_space = raw.umv_space;
+    out->speed_ability = (uint16_t)((uint16_t)raw.speed_ability | (uint16_t)((uint16_t)ext_speed << 8));
+    out->tc_count = raw.tc_count;
+    out->phy_address = raw.phy_address;
+    out->default_speed = raw.default_speed;
+    out->media_type = raw.media_type;
+    out->vlan_filtering_cap = vlan_cap;
+}
+
+static inline uint64_t hns3_max_speed_bps(uint16_t speed_ability) {
+    if ((speed_ability & (HNS3_MAC_SPEED_200G_R4_BIT | HNS3_MAC_SPEED_200G_R4_EXT_BIT)) != 0u) {
+        return 200000000000ULL;
+    }
+    if ((speed_ability & (HNS3_MAC_SPEED_100G_R4_BIT | HNS3_MAC_SPEED_100G_R2_BIT)) != 0u) {
+        return 100000000000ULL;
+    }
+    if ((speed_ability & (HNS3_MAC_SPEED_50G_R2_BIT | HNS3_MAC_SPEED_50G_R1_BIT)) != 0u) {
+        return 50000000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_40G_BIT) != 0u) {
+        return 40000000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_25G_BIT) != 0u) {
+        return 25000000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_10G_BIT) != 0u) {
+        return 10000000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_1G_BIT) != 0u) {
+        return 1000000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_100M_BIT) != 0u) {
+        return 100000000ULL;
+    }
+    if ((speed_ability & HNS3_MAC_SPEED_10M_BIT) != 0u) {
+        return 10000000ULL;
+    }
+    return 0ULL;
+}
+
+/* ---------- Stage 1: Packet buffer split calculator ---------- */
+
+typedef struct hns3_pkt_buf_cfg {
+    uint16_t tx_buf_units[8];
+    uint16_t rx_priv_units[8];
+    uint16_t rx_shared_units;
+    uint16_t rx_priv_wl_high[8];
+    uint16_t rx_priv_wl_low[8];
+    uint16_t rx_com_thrd_high[8];
+    uint16_t rx_com_thrd_low[8];
+    uint16_t rx_com_wl_high;
+    uint16_t rx_com_wl_low;
+    hns3_bool_t send_dcb_wl;
+} hns3_pkt_buf_cfg_t;
+
+static inline uint16_t hns3_pkt_buf_encode_unit(uint32_t bytes) {
+    return (uint16_t)((bytes >> 7) | 0x8000u);
+}
+
+static inline hns3_bool_t hns3_pkt_buf_rx_ok(
+    uint32_t rx_all,
+    uint32_t rx_priv0,
+    uint32_t dv_buf,
+    uint32_t aligned_mps,
+    hns3_bool_t dcb_supported,
+    uint32_t *shared_bytes,
+    uint32_t *com_wl_hi,
+    uint32_t *com_wl_lo,
+    uint32_t com_thrd_hi[8],
+    uint32_t com_thrd_lo[8]
+) {
+    uint32_t shared_buf_min;
+    uint32_t shared_buf_tc = 2u * aligned_mps; /* num_tc = 1: (1 + 1) * aligned_mps */
+    uint32_t shared_std;
+    uint32_t shared_buf;
+    uint32_t hi_thrd;
+    uint32_t lo_thrd;
+    uint32_t i;
+
+    if (dcb_supported) {
+        shared_buf_min = 2u * aligned_mps + dv_buf;
+    } else {
+        shared_buf_min = aligned_mps + 0x1400u + dv_buf;
+    }
+
+    shared_std = (shared_buf_min > shared_buf_tc) ? shared_buf_min : shared_buf_tc;
+    shared_std = (shared_std + 255u) & ~255u;
+
+    if (rx_all < rx_priv0 || (rx_all - rx_priv0) < shared_std) {
+        return HNS3_FALSE;
+    }
+
+    shared_buf = (rx_all - rx_priv0) & ~255u;
+    *shared_bytes = shared_buf;
+
+    if (dcb_supported) {
+        uint32_t half_aligned_mps = aligned_mps / 2u;
+        uint32_t wl_gap = (half_aligned_mps + 255u) & ~255u;
+
+        *com_wl_hi = shared_buf - dv_buf;
+        *com_wl_lo = *com_wl_hi - wl_gap;
+
+        hi_thrd = shared_buf - dv_buf;
+        hi_thrd = (uint32_t)(((uint64_t)hi_thrd * 90u) / 100u);
+        if (hi_thrd < 2u * aligned_mps) {
+            hi_thrd = 2u * aligned_mps;
+        }
+        hi_thrd = hi_thrd & ~255u;
+        lo_thrd = hi_thrd - half_aligned_mps;
+    } else {
+        *com_wl_hi = aligned_mps + 0x1400u;
+        *com_wl_lo = aligned_mps;
+        hi_thrd = aligned_mps + 0x1400u;
+        lo_thrd = aligned_mps;
+    }
+
+    for (i = 0u; i < 8u; i++) {
+        com_thrd_hi[i] = hi_thrd;
+        com_thrd_lo[i] = lo_thrd;
+    }
+
+    return HNS3_TRUE;
+}
+
+static inline hns3_bool_t hns3_calc_pkt_buf(
+    uint32_t pkt_buf_size,
+    uint32_t tx_buf_size,
+    uint32_t dv_buf_size,
+    uint32_t mps,
+    hns3_bool_t dcb_supported,
+    hns3_pkt_buf_cfg_t *out
+) {
+    uint32_t tx_buf;
+    uint32_t dv_buf;
+    uint32_t rx_all;
+    uint32_t aligned_mps;
+    uint32_t half_mps;
+    uint32_t tx_bytes[8];
+    uint32_t priv_bytes[8];
+    uint32_t priv_wl_hi[8];
+    uint32_t priv_wl_lo[8];
+    uint32_t com_thrd_hi[8];
+    uint32_t com_thrd_lo[8];
+    uint32_t shared_bytes = 0u;
+    uint32_t com_wl_hi = 0u;
+    uint32_t com_wl_lo = 0u;
+    hns3_bool_t ok = HNS3_FALSE;
+    uint32_t i;
+
+    if (out == NULL || mps == 0u ||
+        mps > 0xFFFF0000u || tx_buf_size > 0xFFFF0000u || dv_buf_size > 0xFFFF0000u) {
+        return HNS3_FALSE;
+    }
+
+    HNS3_MEMZERO(out, sizeof(*out));
+    HNS3_MEMZERO(tx_bytes, sizeof(tx_bytes));
+    HNS3_MEMZERO(priv_bytes, sizeof(priv_bytes));
+    HNS3_MEMZERO(priv_wl_hi, sizeof(priv_wl_hi));
+    HNS3_MEMZERO(priv_wl_lo, sizeof(priv_wl_lo));
+    HNS3_MEMZERO(com_thrd_hi, sizeof(com_thrd_hi));
+    HNS3_MEMZERO(com_thrd_lo, sizeof(com_thrd_lo));
+
+    tx_buf = (tx_buf_size != 0u) ? tx_buf_size : 0x4000u;
+    tx_buf = (tx_buf + 255u) & ~255u;
+
+    dv_buf = (dv_buf_size != 0u) ? dv_buf_size : 0xA000u;
+    dv_buf = (dv_buf + 255u) & ~255u;
+
+    if (pkt_buf_size <= tx_buf) {
+        return HNS3_FALSE;
+    }
+
+    tx_bytes[0] = tx_buf;
+    rx_all = pkt_buf_size - tx_buf;
+    aligned_mps = (mps + 255u) & ~255u;
+    half_mps = mps >> 1;
+
+    if (dcb_supported) {
+        uint32_t rx_priv = (uint32_t)(((uint64_t)rx_all * 90u) / 100u);
+        uint32_t min_rx_priv = (dv_buf + 0x3C00u + 5u * half_mps + 255u) & ~255u;
+
+        rx_priv = rx_priv & ~255u;
+        if (rx_priv >= min_rx_priv) {
+            priv_bytes[0] = rx_priv;
+            priv_wl_hi[0] = rx_priv - dv_buf;
+            priv_wl_lo[0] = priv_wl_hi[0] - 0x1800u;
+            shared_bytes = 0u;
+            ok = HNS3_TRUE;
+        } else {
+            /* Fallback 1: hclge_rx_buf_calc_all(max=true), TC0 non-PFC */
+            priv_wl_lo[0] = 0u;
+            priv_wl_hi[0] = aligned_mps * 2u;
+            priv_bytes[0] = priv_wl_hi[0] + dv_buf;
+            ok = hns3_pkt_buf_rx_ok(rx_all, priv_bytes[0], dv_buf, aligned_mps,
+                                    HNS3_TRUE, &shared_bytes, &com_wl_hi, &com_wl_lo,
+                                    com_thrd_hi, com_thrd_lo);
+
+            if (!ok) {
+                /* Fallback 2: hclge_rx_buf_calc_all(max=false), TC0 non-PFC */
+                priv_wl_lo[0] = 0u;
+                priv_wl_hi[0] = aligned_mps;
+                priv_bytes[0] = priv_wl_hi[0] + dv_buf;
+                ok = hns3_pkt_buf_rx_ok(rx_all, priv_bytes[0], dv_buf, aligned_mps,
+                                        HNS3_TRUE, &shared_bytes, &com_wl_hi, &com_wl_lo,
+                                        com_thrd_hi, com_thrd_lo);
+            }
+
+            if (!ok) {
+                /* Fallback 3: hclge_drop_nopfc_buf_till_fit (clear TC0 private buffer) */
+                priv_wl_lo[0] = 0u;
+                priv_wl_hi[0] = 0u;
+                priv_bytes[0] = 0u;
+                ok = hns3_pkt_buf_rx_ok(rx_all, 0u, dv_buf, aligned_mps,
+                                        HNS3_TRUE, &shared_bytes, &com_wl_hi, &com_wl_lo,
+                                        com_thrd_hi, com_thrd_lo);
+            }
+        }
+    } else {
+        ok = hns3_pkt_buf_rx_ok(rx_all, 0u, dv_buf, aligned_mps,
+                                HNS3_FALSE, &shared_bytes, &com_wl_hi, &com_wl_lo,
+                                com_thrd_hi, com_thrd_lo);
+    }
+
+    if (!ok) {
+        return HNS3_FALSE;
+    }
+
+    for (i = 0u; i < 8u; i++) {
+        out->tx_buf_units[i]     = hns3_pkt_buf_encode_unit(tx_bytes[i]);
+        out->rx_priv_units[i]    = hns3_pkt_buf_encode_unit(priv_bytes[i]);
+        out->rx_priv_wl_high[i]  = hns3_pkt_buf_encode_unit(priv_wl_hi[i]);
+        out->rx_priv_wl_low[i]   = hns3_pkt_buf_encode_unit(priv_wl_lo[i]);
+        out->rx_com_thrd_high[i] = hns3_pkt_buf_encode_unit(com_thrd_hi[i]);
+        out->rx_com_thrd_low[i]  = hns3_pkt_buf_encode_unit(com_thrd_lo[i]);
+    }
+    out->rx_shared_units = hns3_pkt_buf_encode_unit(shared_bytes);
+    out->rx_com_wl_high  = hns3_pkt_buf_encode_unit(com_wl_hi);
+    out->rx_com_wl_low   = hns3_pkt_buf_encode_unit(com_wl_lo);
+    out->send_dcb_wl     = dcb_supported ? HNS3_TRUE : HNS3_FALSE;
+
+    return HNS3_TRUE;
+}
+
+/* ---------- Stage 1: Shaper parameter calculator ---------- */
+
+static inline uint32_t hns3_shaper_para_calc(uint32_t ir_mbps, uint32_t tick) {
+    const uint32_t default_ir_b = 126u;
+    const uint64_t divisor_clk = 8000ULL;
+    const uint64_t default_divisor_ir_b = 1008000ULL; /* 126 * 1000 * 8 */
+    const uint32_t bs_base = ((5u & 0x1Fu) << 16) | ((20u & 0x1Fu) << 21); /* 0x02850000u */
+    uint32_t ir_b = 0u;
+    uint32_t ir_u = 0u;
+    uint32_t ir_s = 0u;
+    uint64_t ir_calc;
+
+    if (ir_mbps == 0u || tick == 0u) {
+        return bs_base;
+    }
+
+    ir_calc = (default_divisor_ir_b + (uint64_t)(tick >> 1) - 1ULL) / (uint64_t)tick;
+
+    if (ir_calc == (uint64_t)ir_mbps) {
+        ir_b = default_ir_b;
+    } else if (ir_calc > (uint64_t)ir_mbps) {
+        while (ir_calc >= (uint64_t)ir_mbps && ir_s < 15u) {
+            ir_s++;
+            ir_calc = default_divisor_ir_b / ((uint64_t)tick * (1ULL << ir_s));
+        }
+        ir_b = (uint32_t)(((uint64_t)ir_mbps * (uint64_t)tick * (1ULL << ir_s) +
+                           (divisor_clk >> 1)) / divisor_clk);
+    } else {
+        while (ir_calc < (uint64_t)ir_mbps && ir_u < 15u) {
+            uint64_t numerator;
+            ir_u++;
+            numerator = default_divisor_ir_b * (1ULL << ir_u);
+            ir_calc = (numerator + (uint64_t)(tick >> 1)) / (uint64_t)tick;
+        }
+        if (ir_calc == (uint64_t)ir_mbps) {
+            ir_b = default_ir_b;
+        } else {
+            uint64_t denominator;
+            if (ir_u > 0u) {
+                ir_u--;
+            }
+            denominator = divisor_clk * (1ULL << ir_u);
+            ir_b = (uint32_t)(((uint64_t)ir_mbps * (uint64_t)tick +
+                               (denominator >> 1)) / denominator);
+        }
+    }
+
+    return bs_base |
+           ((ir_b & 0xFFu) << 0) |
+           ((ir_u & 0x0Fu) << 8) |
+           ((ir_s & 0x0Fu) << 12);
+}
+
+/* ---------- Stage 1: Speed conversion helpers ---------- */
+
+static inline uint32_t hns3_fw_speed_to_mbps(uint8_t fw_speed) {
+    switch (fw_speed) {
+    case 0u: return 1000u;
+    case 1u: return 10000u;
+    case 2u: return 25000u;
+    case 3u: return 40000u;
+    case 4u: return 50000u;
+    case 5u: return 100000u;
+    case 6u: return 10u;
+    case 7u: return 100u;
+    case 8u: return 200000u;
+    default: return 0u;
+    }
+}
+
+static inline uint8_t hns3_mbps_to_fw_speed(uint32_t mbps) {
+    switch (mbps) {
+    case 1000u:   return 0u;
+    case 10000u:  return 1u;
+    case 25000u:  return 2u;
+    case 40000u:  return 3u;
+    case 50000u:  return 4u;
+    case 100000u: return 5u;
+    case 10u:     return 6u;
+    case 100u:    return 7u;
+    case 200000u: return 8u;
+    default:      return 0xFFu;
+    }
+}
+
+static inline uint8_t hns3_speed_dup_byte(uint8_t fw_speed, hns3_bool_t full_duplex) {
+    return (uint8_t)((fw_speed & 0x3Fu) | (full_duplex ? 0x80u : 0x00u));
+}
+
+/* ---------- Stage 1 & 2: Vector & RSS encoders ---------- */
+
+static inline uint16_t hns3_encode_vector_ring_entry(
+    uint8_t ring_type,
+    uint16_t tqp_idx,
+    uint8_t gl_idx
+) {
+    return (uint16_t)(((uint32_t)(ring_type & 0x03u)) |
+                      (((uint32_t)(tqp_idx & 0x07FFu)) << 2) |
+                      (((uint32_t)(gl_idx & 0x03u)) << 13));
+}
+
+static inline uint16_t hns3_encode_rss_tc_mode(
+    hns3_bool_t valid,
+    uint16_t tc_offset,
+    uint16_t rss_size
+) {
+    uint32_t size_log2 = 0u;
+    if (rss_size > 1u) {
+        uint32_t v = (uint32_t)rss_size - 1u;
+        while (v != 0u && size_log2 < 15u) {
+            v >>= 1;
+            size_log2++;
+        }
+    }
+
+    return (uint16_t)((valid ? (1u << 15) : 0u) |
+                      ((size_log2 & 0x07u) << 12) |
+                      (((size_log2 >> 3) & 0x01u) << 11) |
+                      ((uint32_t)tc_offset & 0x07FFu));
+}
+
+/* ---------- Stage 2: TX/RX descriptor & ring math helpers ---------- */
+
+#define HNS3_TXD_FE_MASK       0x0010u
+#define HNS3_TXD_VLD_MASK      0x0100u
+#define HNS3_RXD_VLD_MASK      0x00000010u
+#define HNS3_RXD_FE_MASK       0x00000100u
+#define HNS3_RXD_L2E_MASK      0x00010000u
+#define HNS3_RXD_TRUNCAT_MASK  0x00080000u
+#define HNS3_RXD_ERR_DROP_MASK (HNS3_RXD_L2E_MASK | HNS3_RXD_TRUNCAT_MASK)
+
+static inline uint16_t hns3_ring_advance(uint16_t idx, uint16_t delta, uint16_t size) {
+    if (size == 0u) {
+        return 0u;
+    }
+    return (uint16_t)(((uint32_t)idx + (uint32_t)delta) % (uint32_t)size);
+}
+
+static inline uint16_t hns3_ring_free_count(uint16_t ntu, uint16_t ntc, uint16_t size) {
+    if (size <= 1u || ntu >= size || ntc >= size) {
+        return 0u;
+    }
+    if (ntu >= ntc) {
+        return (uint16_t)(((uint32_t)size - (uint32_t)ntu + (uint32_t)ntc) - 1u);
+    }
+    return (uint16_t)(((uint32_t)ntc - (uint32_t)ntu) - 1u);
+}
+
+static inline uint16_t hns3_tx_bd_flags(hns3_bool_t is_last) {
+    return (uint16_t)(HNS3_TXD_VLD_MASK | (is_last ? HNS3_TXD_FE_MASK : 0u));
+}
+
+static inline hns3_bool_t hns3_tx_bd_is_done(uint16_t bdtp_fe_sc_vld_ra_ri) {
+    return ((bdtp_fe_sc_vld_ra_ri & HNS3_TXD_VLD_MASK) == 0u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
+static inline hns3_bool_t hns3_rx_bd_is_valid(uint32_t bd_base_info) {
+    return ((bd_base_info & HNS3_RXD_VLD_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
+static inline hns3_bool_t hns3_rx_bd_is_fe(uint32_t bd_base_info) {
+    return ((bd_base_info & HNS3_RXD_FE_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
+static inline hns3_bool_t hns3_rx_bd_has_error(
+    uint32_t l234_info,
+    uint16_t pkt_len,
+    uint16_t max_len
+) {
+    if (pkt_len == 0u || pkt_len > max_len ||
+        (l234_info & HNS3_RXD_ERR_DROP_MASK) != 0u) {
+        return HNS3_TRUE;
+    }
+    return HNS3_FALSE;
+}
+
+#endif /* HNS3_PROTO_H */
