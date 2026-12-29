@@ -36,6 +36,7 @@ a222.sys  = 1,,
 [HNS3.NT]
 CopyFiles               = File_Copy
 AddReg                  = ndi.reg
+AddReg                  = params.reg
 AddReg                  = interrupt.reg
 
 FeatureScore            = 0xFE
@@ -57,6 +58,60 @@ BusType                 = 5     ; PCI
 HKR, Ndi\Interfaces,    UpperRange, 0, "ndis5"
 HKR, Ndi\Interfaces,    LowerRange, 0, "ethernet"
 HKR, Ndi,               Service,    0, %ServiceName%
+
+[params.reg]
+HKR, Ndi\params\*JumboPacket,                  ParamDesc, 0, %JumboPacket%
+HKR, Ndi\params\*JumboPacket,                  default,   0, "1514"
+HKR, Ndi\params\*JumboPacket,                  type,      0, "enum"
+HKR, Ndi\params\*JumboPacket\enum,             "1514",    0, %Disabled%
+HKR, Ndi\params\*JumboPacket\enum,             "4088",    0, %Bytes4088%
+HKR, Ndi\params\*JumboPacket\enum,             "9014",    0, %Bytes9014%
+
+HKR, Ndi\params\*RSS,                          ParamDesc, 0, %RSS%
+HKR, Ndi\params\*RSS,                          default,   0, "1"
+HKR, Ndi\params\*RSS,                          type,      0, "enum"
+HKR, Ndi\params\*RSS\enum,                     "0",       0, %Disabled%
+HKR, Ndi\params\*RSS\enum,                     "1",       0, %Enabled%
+
+HKR, Ndi\params\*IPChecksumOffloadIPv4,        ParamDesc, 0, %IPChksumOffv4%
+HKR, Ndi\params\*IPChecksumOffloadIPv4,        default,   0, "3"
+HKR, Ndi\params\*IPChecksumOffloadIPv4,        type,      0, "enum"
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,   "0",       0, %Disabled%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,   "1",       0, %TxEnabled%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,   "2",       0, %RxEnabled%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,   "3",       0, %RxTxEnabled%
+
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,       ParamDesc, 0, %TCPChksumOffv4%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,       default,   0, "3"
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,       type,      0, "enum"
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum,  "0",       0, %Disabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum,  "1",       0, %TxEnabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum,  "2",       0, %RxEnabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum,  "3",       0, %RxTxEnabled%
+
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,       ParamDesc, 0, %TCPChksumOffv6%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,       default,   0, "3"
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,       type,      0, "enum"
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum,  "0",       0, %Disabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum,  "1",       0, %TxEnabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum,  "2",       0, %RxEnabled%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum,  "3",       0, %RxTxEnabled%
+
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,       ParamDesc, 0, %UDPChksumOffv4%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,       default,   0, "3"
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,       type,      0, "enum"
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum,  "0",       0, %Disabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum,  "1",       0, %TxEnabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum,  "2",       0, %RxEnabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum,  "3",       0, %RxTxEnabled%
+
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,       ParamDesc, 0, %UDPChksumOffv6%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,       default,   0, "3"
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,       type,      0, "enum"
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum,  "0",       0, %Disabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum,  "1",       0, %TxEnabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum,  "2",       0, %RxEnabled%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum,  "3",       0, %RxTxEnabled%
 
 [interrupt.reg]
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
@@ -106,3 +161,17 @@ A223.DeviceDesc = "HNS3 25Ge RDMA MACSec"
 a222.SVCDESC = "HNS3 a222 driver Service"
 
 ServiceName = "a222"
+Disabled = "Disabled"
+Enabled = "Enabled"
+TxEnabled = "Tx Enabled"
+RxEnabled = "Rx Enabled"
+RxTxEnabled = "Rx & Tx Enabled"
+JumboPacket = "Jumbo Packet"
+Bytes4088 = "4088 Bytes"
+Bytes9014 = "9014 Bytes"
+RSS = "Receive Side Scaling"
+IPChksumOffv4 = "IPv4 Checksum Offload"
+TCPChksumOffv4 = "TCP Checksum Offload (IPv4)"
+TCPChksumOffv6 = "TCP Checksum Offload (IPv6)"
+UDPChksumOffv4 = "UDP Checksum Offload (IPv4)"
+UDPChksumOffv6 = "UDP Checksum Offload (IPv6)"
