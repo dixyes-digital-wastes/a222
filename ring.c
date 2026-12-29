@@ -1,12 +1,6 @@
 
 #include "precomp.h"
 
-#include "trace.h"
-
-#include "precomp.h"
-
-#include <netadaptercx.h>
-
 #include "a222_magics.h"
 #include "trace.h"
 #include "device.h"
@@ -24,6 +18,27 @@ AllocateTQPs(
         TraceLoggingPointer(adapter, "Adapter")
     );
 
+    if (adapter->TQPNum == 0 || adapter->Config.TQPDescNum == 0) {
+        status = STATUS_INVALID_PARAMETER;
+        A222LogError(
+            "Invalid TQP geometry: TQPNum=%u TQPDescNum=%u\n",
+            adapter->TQPNum,
+            adapter->Config.TQPDescNum
+        );
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingUInt16(adapter->TQPNum, "TQPNum"),
+            TraceLoggingUInt16(adapter->Config.TQPDescNum, "TQPDescNum"),
+            TraceLoggingString("Invalid TQP geometry", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
+    SIZE_T tqpArrayBytes = sizeof(A222TQP) * (SIZE_T)adapter->TQPNum;
+    SIZE_T ringBytes = (SIZE_T)adapter->Config.TQPDescNum * sizeof(A222PacketDesc);
+    SIZE_T totalDescBytes = ringBytes * (SIZE_T)adapter->TQPNum * 2;
+
     WDF_OBJECT_ATTRIBUTES attributes;
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.ParentObject = adapter->WdfDevice;
@@ -33,11 +48,12 @@ AllocateTQPs(
         &attributes,
         NonPagedPoolNx,
         'A222',     // 内存标签
-        sizeof(A222TQP) * adapter->TQPNum,
+        tqpArrayBytes,
         &memory,
-        &adapter->TQPs
+        (PVOID *)&adapter->TQPs
     );
     if (!NT_SUCCESS(status)) {
+        A222LogError("WdfMemoryCreate for TQPs failed: 0x%08lx\n", status);
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingString("Failed to create memory for TQPs", "Error"),
@@ -45,42 +61,50 @@ AllocateTQPs(
         );
         goto out;
     }
-    RtlZeroMemory(adapter->TQPs, sizeof(A222TQP) * adapter->TQPNum);
+    RtlZeroMemory(adapter->TQPs, tqpArrayBytes);
 
     void *va;
     PHYSICAL_ADDRESS pa;
     WDFCOMMONBUFFER buffer;
 
-    // allocate desc queue
+    // allocate desc queue (TX + RX rings for all TQPs)
     status = WdfCommonBufferCreate(
         adapter->DmaEnabler,
-        adapter->Config.TQPDescNum * sizeof(A222PacketDesc) * adapter->TQPNum * 2,
+        totalDescBytes,
         WDF_NO_OBJECT_ATTRIBUTES,
         &buffer
     );
     if (!NT_SUCCESS(status)) {
+        A222LogError("WdfCommonBufferCreate for TQP rings failed: 0x%08lx\n", status);
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Failed to create TQP Rx Desc buffer", "Error"),
+            TraceLoggingString("Failed to create TQP Desc buffer", "Error"),
             TraceLoggingNTStatus(status, "Status")
         );
         goto out;
     }
 
     va = WdfCommonBufferGetAlignedVirtualAddress(buffer);
-    RtlZeroMemory(va, adapter->Config.TQPDescNum * sizeof(A222PacketDesc) * adapter->TQPNum * 2);
+    RtlZeroMemory(va, totalDescBytes);
     pa = WdfCommonBufferGetAlignedLogicalAddress(buffer);
 
-    for (UINT32 i = 0; i < adapter->TQPNum; i++) {
+    for (USHORT i = 0; i < adapter->TQPNum; i++) {
         A222TQP *tqp = &adapter->TQPs[i];
-        uintptr_t txOffset = i * adapter->Config.TQPDescNum * sizeof(A222PacketDesc);
-        uintptr_t rxOffset = (i + adapter->TQPNum) * adapter->Config.TQPDescNum * sizeof(A222PacketDesc);
+        SIZE_T txOffset = (SIZE_T)i * ringBytes;
+        SIZE_T rxOffset = ((SIZE_T)i + (SIZE_T)adapter->TQPNum) * ringBytes;
 
-        tqp->TxDesc = (A222PacketDesc *)((uintptr_t)va + txOffset);
-        tqp->RxDesc = (A222PacketDesc *)((uintptr_t)va + rxOffset);
-        tqp->TxDescAddr = (PHYSICAL_ADDRESS){ .QuadPart = pa.QuadPart + txOffset };
-        tqp->RxDescAddr = (PHYSICAL_ADDRESS){ .QuadPart = pa. QuadPart + rxOffset };
+        tqp->TxDesc = (A222PacketDesc *)((PUCHAR)va + txOffset);
+        tqp->RxDesc = (A222PacketDesc *)((PUCHAR)va + rxOffset);
+        tqp->TxDescAddr.QuadPart = pa.QuadPart + (LONGLONG)txOffset;
+        tqp->RxDescAddr.QuadPart = pa.QuadPart + (LONGLONG)rxOffset;
     }
+
+    A222LogInfo(
+        "Allocated %u TQPs (%u descs/ring, %llu bytes)\n",
+        adapter->TQPNum,
+        adapter->Config.TQPDescNum,
+        (unsigned long long)totalDescBytes
+    );
 
 out:
     TraceExitResult(status);

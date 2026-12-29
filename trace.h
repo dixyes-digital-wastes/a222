@@ -58,3 +58,16 @@ TRACELOGGING_DECLARE_PROVIDER(A222TraceProvider);
         TraceLoggingLevel(TRACE_LEVEL_VERBOSE), \
         TraceLoggingFunctionName(), \
         TraceLoggingInt32(KeGetCurrentIrql(), "CurrentIRQL"))
+
+#if DBG
+#define A222LogError(...) \
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_ERROR_LEVEL, "[a222] ERR: " __VA_ARGS__)
+#define A222LogInfo(...) \
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_INFO_LEVEL, "[a222] " __VA_ARGS__)
+#define A222LogDebug(...) \
+    DbgPrintEx(DPFLTR_IHVNETWORK_ID, DPFLTR_TRACE_LEVEL, "[a222] DBG: " __VA_ARGS__)
+#else
+#define A222LogError(...) ((void)0)
+#define A222LogInfo(...)  ((void)0)
+#define A222LogDebug(...) ((void)0)
+#endif

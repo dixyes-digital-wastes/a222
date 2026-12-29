@@ -4,9 +4,10 @@
  * hns3_desc
  * all integers are little-endian
  */
+#pragma pack(push, 1)
 typedef struct _A222PacketDesc {
     union {
-        uintptr_t addr;  // Address of the packet data
+        UINT64 addr;  // Address of the packet data
         USHORT checksum;
         struct {
             ULONG ts_nsec;
@@ -66,12 +67,22 @@ typedef struct _A222PacketDesc {
         } rx;
     };
 } A222PacketDesc;
+#pragma pack(pop)
+
+C_ASSERT(sizeof(A222PacketDesc) == 32);
 
 typedef struct _A222TQP {
     A222PacketDesc *TxDesc;
     PHYSICAL_ADDRESS TxDescAddr;
     A222PacketDesc *RxDesc;
     PHYSICAL_ADDRESS RxDescAddr;
+    USHORT TxDescCount;
+    USHORT RxDescCount;
+    BOOLEAN TxStarted;
+    BOOLEAN RxStarted;
+    BOOLEAN RingEnabled;
+    BOOLEAN VectorBound;
+    ULONG DeferredTxDoorbell;
 } A222TQP;
 
 typedef struct _A222_ADAPTER A222_ADAPTER;

@@ -158,12 +158,43 @@ NTSTATUS InitCommandQueue(
     _In_ A222_ADAPTER *adapter
 );
 
+VOID StopCommandQueue(
+    _In_ A222_ADAPTER *adapter
+);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
+NTSTATUS ExecuteCommandsSyncEx(
+    _In_ A222_ADAPTER *adapter,
+    _Inout_ A222CmdQueue *cmdQueue,
+    _Inout_updates_(cmdCount) A222CmdDesc *cmdDesc,
+    _In_ USHORT cmdCount,
+    _In_ USHORT usTimeout, // 0 for default timeout
+    _In_ BOOLEAN allowNotSupported,
+    _Out_opt_ USHORT *outFwRet
+);
+
+_IRQL_requires_same_
+_IRQL_requires_max_(APC_LEVEL)
 NTSTATUS ExecuteCommandsSync(
     _In_ A222_ADAPTER *adapter,
-    _In_ A222CmdQueue *cmdQueue,
-    _Inout_ A222CmdDesc *cmdDesc,
+    _Inout_ A222CmdQueue *cmdQueue,
+    _Inout_updates_(cmdCount) A222CmdDesc *cmdDesc,
     _In_ USHORT cmdCount,
     _In_ USHORT usTimeout // 0 for default timeout
+);
+
+NTSTATUS SetTQPComEnableSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN enabled
+);
+
+NTSTATUS BindRingToVectorSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT vectorId,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN bind
 );
 
 NTSTATUS QueryFirmwareVersionSync(
@@ -194,6 +225,11 @@ NTSTATUS ResetTQPQueueSync(
     _In_ A222_ADAPTER *adapter,
     _In_ USHORT tqpId,
     _In_ BOOLEAN enabled
+);
+
+NTSTATUS ResetTQPCompleteSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId
 );
 
 NTSTATUS SetTQPMapSync(

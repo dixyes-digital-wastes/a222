@@ -60,6 +60,8 @@ HKR, Ndi,               Service,    0, %ServiceName%
 
 [interrupt.reg]
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 16
 
 [File_Copy]
 a222.sys

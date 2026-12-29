@@ -4,6 +4,12 @@
 #include "adapter.h"
 #include "a222_magics.h"
 #include "command.h"
+#include "hns3_proto.h"
+
+C_ASSERT(sizeof(A222CmdDesc) == 32);
+C_ASSERT(sizeof(A222CmdDesc) == sizeof(hns3_cmd_desc_t));
+C_ASSERT(sizeof(ULONG) == sizeof(uint32_t));
+C_ASSERT(sizeof(USHORT) == sizeof(uint16_t));
 
 
 NTSTATUS InitCommandQueue(
@@ -63,16 +69,48 @@ out:
     return status;
 }
 
+VOID StopCommandQueue(
+    _In_ A222_ADAPTER *adapter
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter")
+    );
+
+    BOOLEAN lockHeld = (adapter->CSQ.queue != NULL) ? TRUE : FALSE;
+    if (lockHeld) {
+        ExAcquireFastMutex(&adapter->CSQ.lock);
+    }
+
+    if (adapter->ConfRegBase != NULL) {
+        A222WriteReg(adapter, A222_CSQ_DEPTH_REG, 0);
+        A222WriteReg(adapter, A222_CSQ_TAIL_REG, 0);
+        A222WriteReg(adapter, A222_CSQ_HEAD_REG, 0);
+        A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_L, 0);
+        A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_H, 0);
+        KeMemoryBarrier();
+    }
+
+    adapter->CSQ.queue = NULL;
+    adapter->CSQ.nextToUse = 0;
+
+    if (lockHeld) {
+        ExReleaseFastMutex(&adapter->CSQ.lock);
+    }
+
+    TraceExitResult(STATUS_SUCCESS);
+}
+
 // linux驱动里所有csq、crq发送的cmd都是带HCLGE_COMM_CMD_FLAG_NO_INTR的
 // 都要阻塞执行，所以就偷懒不实现异步cmd执行了
-_IRQL_requires_same_
-_IRQL_requires_max_(APC_LEVEL)
-NTSTATUS ExecuteCommandsSync(
-    _In_ A222_ADAPTER *adapter,
-    _In_ A222CmdQueue *cmdQueue,
-    _Inout_ A222CmdDesc *cmdDesc,
-    _In_ USHORT cmdCount,
-    _In_ USHORT usTimeout
+_Use_decl_annotations_
+NTSTATUS ExecuteCommandsSyncEx(
+    A222_ADAPTER *adapter,
+    A222CmdQueue *cmdQueue,
+    A222CmdDesc *cmdDesc,
+    USHORT cmdCount,
+    USHORT usTimeout,
+    BOOLEAN allowNotSupported,
+    USHORT *outFwRet
 ) {
     TraceEntry(
         TraceLoggingPointer(cmdQueue, "CmdQueue"),
@@ -81,65 +119,97 @@ NTSTATUS ExecuteCommandsSync(
     );
 
     NTSTATUS status = STATUS_SUCCESS;
-    USHORT nextToUse = cmdQueue->nextToUse;
-
-    ExAcquireFastMutex(&cmdQueue->lock);
-    if (usTimeout == 0) {
-        usTimeout = cmdQueue->usTimeout;
+    if (outFwRet != NULL) {
+        *outFwRet = 0;
     }
 
-    if (cmdCount > A222_CMQ_DESC_NUM) {
+    ExAcquireFastMutex(&cmdQueue->lock);
+
+    if (cmdQueue->queue == NULL) {
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto out;
+    }
+
+    if (cmdCount == 0 || cmdCount > A222_CMQ_DESC_NUM) {
         status = STATUS_INVALID_PARAMETER;
         goto out;
     }
 
-    if (cmdCount + nextToUse <= A222_CMQ_DESC_NUM) {
-        RtlCopyMemory(
-            &cmdQueue->queue[cmdQueue->nextToUse],
-            &cmdDesc[0],
-            sizeof(cmdDesc[0]) * cmdCount
-        );
-        nextToUse += cmdCount;
-    } else {
-        // [ntu, max) <- [0, cmdCount - ntu)
-        RtlCopyMemory(
-            &cmdQueue->queue[cmdQueue->nextToUse],
-            &cmdDesc[0],
-            sizeof(cmdDesc[0]) * (A222_CMQ_DESC_NUM - cmdQueue->nextToUse)
-        );
-        // [0, new ntu) <- [max - ntu, cmdCount)
-        RtlCopyMemory(
-            &cmdQueue->queue[0],
-            &cmdDesc[A222_CMQ_DESC_NUM - cmdQueue->nextToUse],
-            sizeof(cmdDesc[0]) * (nextToUse + cmdCount - A222_CMQ_DESC_NUM)
-        );
-        nextToUse = cmdCount + nextToUse - A222_CMQ_DESC_NUM;
+    if (usTimeout == 0) {
+        usTimeout = cmdQueue->usTimeout;
     }
+
+    USHORT oldNextToUse = cmdQueue->nextToUse;
+    USHORT newNextToUse = oldNextToUse;
+    BOOLEAN isChained = (cmdCount > 1 && (cmdDesc[0].flags & A222_CMD_FLAG_NEXT) != 0) ? TRUE : FALSE;
+
+    if (!hns3_csq_copy_in(
+            (hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (const hns3_cmd_desc_t *)cmdDesc,
+            cmdCount,
+            &newNextToUse)) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    KeMemoryBarrier();
     A222WriteReg(
         adapter,
         A222_CSQ_TAIL_REG,
-        nextToUse
+        newNextToUse
     );
+    cmdQueue->nextToUse = newNextToUse;
 
     // 等命令执行完毕
-    DWORD commandDone = FALSE;
-    USHORT i = 0;
-    for (; i < usTimeout; i++) {
+    BOOLEAN commandDone = FALSE;
+    ULONG spinLimit = (usTimeout < 500) ? (ULONG)usTimeout : 500UL;
+    ULONG elapsedUs = 0;
+
+    for (ULONG i = 0; i < spinLimit; i++) {
         // 头==尾，说明命令执行完毕
-        if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == nextToUse) {
+        if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
             commandDone = TRUE;
             break;
         }
-        LARGE_INTEGER delayInterval = { 
-            .QuadPart = -10 // 1us, relative
-        };
-        KeDelayExecutionThread(KernelMode, FALSE, &delayInterval);
+        KeStallExecutionProcessor(1);
+        elapsedUs++;
     }
+    if (!commandDone && A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
+        commandDone = TRUE;
+    }
+
+    if (!commandDone && elapsedUs < (ULONG)usTimeout) {
+        LARGE_INTEGER delayInterval;
+        delayInterval.QuadPart = -10000LL; // 1ms, relative
+        while (elapsedUs < (ULONG)usTimeout) {
+            KeDelayExecutionThread(KernelMode, FALSE, &delayInterval);
+            elapsedUs += 1000;
+            if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
+                commandDone = TRUE;
+                break;
+            }
+        }
+    }
+
     if (!commandDone) {
+        ULONG head = A222ReadReg(adapter, A222_CSQ_HEAD_REG);
         status = STATUS_TIMEOUT;
+        A222LogError(
+            "CSQ timeout: opcode=0x%04x count=%u head=%lu tail=%u timeout=%u us\n",
+            cmdDesc[0].opcode,
+            cmdCount,
+            head,
+            newNextToUse,
+            usTimeout
+        );
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingString("Command timeout", "Error"),
+            TraceLoggingHexUInt16(cmdDesc[0].opcode, "Opcode"),
+            TraceLoggingUInt32(head, "Head"),
+            TraceLoggingUInt16(newNextToUse, "Tail"),
             TraceLoggingNTStatus(status, "Status")
         );
         goto out;
@@ -147,36 +217,79 @@ NTSTATUS ExecuteCommandsSync(
 
     TraceDebug(
         TraceLoggingPointer(adapter, "Adapter"),
-        TraceLoggingUInt16(i, "CommandLoopCount")
+        TraceLoggingUInt32(elapsedUs, "CommandElapsedUs")
     );
 
+    KeMemoryBarrier();
+
     // 读取命令返回值
-    if (cmdCount + nextToUse <= A222_CMQ_DESC_NUM) {
-        RtlCopyMemory(
-            &cmdDesc[0],
-            &cmdQueue->queue[cmdQueue->nextToUse],
-            sizeof(cmdDesc[0]) * cmdCount
+    if (!hns3_csq_copy_out(
+            (const hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (hns3_cmd_desc_t *)cmdDesc,
+            cmdCount)) {
+        status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    USHORT errIdx = 0;
+    USHORT fwRet = hns3_csq_check_retval(
+        (const hns3_cmd_desc_t *)cmdDesc,
+        cmdCount,
+        isChained ? HNS3_TRUE : HNS3_FALSE,
+        &errIdx
+    );
+    if (outFwRet != NULL) {
+        *outFwRet = fwRet;
+    }
+    if (fwRet != 0) {
+        if (allowNotSupported && fwRet == A222_CMD_RET_NOT_SUPPORTED) {
+            goto out;
+        }
+        USHORT errOpcode = (errIdx < cmdCount) ? cmdDesc[errIdx].opcode : cmdDesc[0].opcode;
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+        A222LogError(
+            "CSQ firmware error: opcode=0x%04x idx=%u/%u ret=0x%04x\n",
+            errOpcode,
+            errIdx,
+            cmdCount,
+            fwRet
         );
-    } else {
-        // [0, max - ntu) <- [ntu, max)
-        RtlCopyMemory(
-            &cmdDesc[0],
-            &cmdQueue->queue[cmdQueue->nextToUse],
-            sizeof(cmdDesc[0]) * (A222_CMQ_DESC_NUM - cmdQueue->nextToUse)
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingString("Command returned firmware error", "Error"),
+            TraceLoggingHexUInt16(errOpcode, "Opcode"),
+            TraceLoggingUInt16(errIdx, "ErrorIndex"),
+            TraceLoggingHexUInt16(fwRet, "FirmwareRet"),
+            TraceLoggingNTStatus(status, "Status")
         );
-        // [max - ntu, cmdCount) <- [0, new ntu)
-        RtlCopyMemory(
-            &cmdDesc[A222_CMQ_DESC_NUM - cmdQueue->nextToUse],
-            &cmdQueue->queue[0],
-            sizeof(cmdDesc[0]) * (nextToUse - 1)
-        );
+        goto out;
     }
 
 out:
-    cmdQueue->nextToUse = nextToUse;
     ExReleaseFastMutex(&cmdQueue->lock);
     TraceExitResult(status);
     return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS ExecuteCommandsSync(
+    A222_ADAPTER *adapter,
+    A222CmdQueue *cmdQueue,
+    A222CmdDesc *cmdDesc,
+    USHORT cmdCount,
+    USHORT usTimeout
+) {
+    return ExecuteCommandsSyncEx(
+        adapter,
+        cmdQueue,
+        cmdDesc,
+        cmdCount,
+        usTimeout,
+        FALSE,
+        NULL
+    );
 }
 
 NTSTATUS QueryFirmwareVersionSync(
@@ -275,7 +388,7 @@ NTSTATUS ClearHardwareResource(
         .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN
     };
 
-    status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+    status = ExecuteCommandsSyncEx(adapter, &adapter->CSQ, &cmdDesc, 1, 0, TRUE, NULL);
     if (!NT_SUCCESS(status)) {
         goto out;
     }
@@ -315,51 +428,47 @@ NTSTATUS GetCfgParam(
         goto out;
     }
 
-    A222CfgParam1 *cfgParam1 = (A222CfgParam1*)&cmdDescs[0].data[2];
-    A222CfgParam2 *cfgParam2 = (A222CfgParam2*)&cmdDescs[1].data[2];
+    hns3_parsed_cfg_t parsed;
+    hns3_parse_cfg_param(
+        (const uint32_t *)cmdDescs[0].data,
+        (const uint32_t *)cmdDescs[1].data,
+        &parsed
+    );
+
+    RtlZeroMemory(cfg, sizeof(*cfg));
+    cfg->MACAddress.Length = 6;
+    RtlCopyMemory(cfg->MACAddress.Address, parsed.mac_addr, sizeof(parsed.mac_addr));
+    cfg->NUMANodeMap = parsed.numa_node_map;
+    cfg->VFRSSSizeMax = parsed.vf_rss_size_max;
+    cfg->PFRSSSizeMax = parsed.pf_rss_size_max;
+    cfg->TxSpareBufSize = parsed.tx_spare_buf_size;
+    cfg->TQPDescNum = parsed.tqp_desc_num;
+    cfg->RxBufSize = parsed.rx_buf_size;
+    cfg->UMVSpace = parsed.umv_space;
+    cfg->SpeedAbility = parsed.speed_ability;
+    cfg->TCCount = parsed.tc_count;
+    cfg->PhyAddress = parsed.phy_address;
+    cfg->DefaultSpeed = parsed.default_speed;
+    cfg->MediaType = parsed.media_type;
+    cfg->VLANFilteringCapability = parsed.vlan_filtering_cap;
+
     TraceDebug(
         TraceLoggingPointer(adapter, "Adapter"),
-        TraceLoggingHexUInt8(cfgParam1->VMDQVportNum, "CfgParam1.VMDQVportNum"),
-        TraceLoggingHexUInt8(cfgParam1->TCCount, "CfgParam1.TCCount"),
-        TraceLoggingHexUInt16(cfgParam1->TQPDescNum, "CfgParam1.TQPDescNum"),
-        TraceLoggingHexUInt8(cfgParam1->PhyAddress, "CfgParam1.PhyAddress"),
-        TraceLoggingHexUInt8(cfgParam1->MediaType, "CfgParam1.MediaType"),
-        TraceLoggingHexUInt16(cfgParam1->RxBufSize, "CfgParam1.RxBufSize"),
-        TraceLoggingHexUInt8Array(cfgParam1->LEMACAddress, 6, "CfgParam1.LEMACAddress"),
-        TraceLoggingHexUInt8(cfgParam1->DefaultSpeed, "CfgParam1.DefaultSpeed"),
-        TraceLoggingHexUInt8(cfgParam1->VFRSSSizeMax, "CfgParam1.VFRSSSizeMax"),
-        TraceLoggingHexUInt32(cfgParam2->NUMANodeMap, "CfgParam2.NUMANodeMap"),
-        TraceLoggingHexUInt8(cfgParam2->SpeedAbility, "CfgParam2.SpeedAbility"),
-        TraceLoggingHexUInt8(cfgParam2->VLANFilteringCapability, "CfgParam2.VLANFilteringCapability"),
-        TraceLoggingHexUInt8(cfgParam2->ExtSpeedAbility, "CfgParam2.ExtSpeedAbility"),
-        TraceLoggingHexUInt16(cfgParam2->UMVSpace, "CfgParam2.UMVSpace"),
-        TraceLoggingHexUInt16(cfgParam2->PFRSSSizeMaxShift, "CfgParam2.PFRSSSizeMaxShift"),
-        TraceLoggingHexUInt16(cfgParam2->TxSpareBufSizeDividedBy4k, "CfgParam2.TxSpareBufSizeDividedBy4k"),
-        TraceLoggingHexUInt16(cfgParam2->Reserved1, "CfgParam2.Reserved2"),
-        TraceLoggingHexUInt32(cfgParam2->Reserved2, "CfgParam2.Reserved3")
+        TraceLoggingHexUInt8(cfg->TCCount, "Cfg.TCCount"),
+        TraceLoggingHexUInt16(cfg->TQPDescNum, "Cfg.TQPDescNum"),
+        TraceLoggingHexUInt8(cfg->PhyAddress, "Cfg.PhyAddress"),
+        TraceLoggingHexUInt8(cfg->MediaType, "Cfg.MediaType"),
+        TraceLoggingHexUInt16(cfg->RxBufSize, "Cfg.RxBufSize"),
+        TraceLoggingHexUInt8Array(cfg->MACAddress.Address, 6, "Cfg.MACAddress"),
+        TraceLoggingHexUInt8(cfg->DefaultSpeed, "Cfg.DefaultSpeed"),
+        TraceLoggingHexUInt32(cfg->VFRSSSizeMax, "Cfg.VFRSSSizeMax"),
+        TraceLoggingHexUInt32(cfg->NUMANodeMap, "Cfg.NUMANodeMap"),
+        TraceLoggingHexUInt16(cfg->SpeedAbility, "Cfg.SpeedAbility"),
+        TraceLoggingHexUInt8(cfg->VLANFilteringCapability, "Cfg.VLANFilteringCapability"),
+        TraceLoggingHexUInt16(cfg->UMVSpace, "Cfg.UMVSpace"),
+        TraceLoggingHexUInt32(cfg->PFRSSSizeMax, "Cfg.PFRSSSizeMax"),
+        TraceLoggingHexUInt32(cfg->TxSpareBufSize, "Cfg.TxSpareBufSize")
     );
-    cfg->TCCount = cfgParam1->TCCount;
-    cfg->TQPDescNum = cfgParam1->TQPDescNum;
-    cfg->PhyAddress = cfgParam1->PhyAddress;
-    cfg->MediaType = cfgParam1->MediaType;
-    cfg->RxBufSize = cfgParam1->RxBufSize;
-    cfg->MACAddress.Length = 6;
-    cfg->MACAddress.Address[0] = cfgParam1->LEMACAddress[0];
-    cfg->MACAddress.Address[1] = cfgParam1->LEMACAddress[1];
-    cfg->MACAddress.Address[2] = cfgParam1->LEMACAddress[2];
-    cfg->MACAddress.Address[3] = cfgParam1->LEMACAddress[3];
-    cfg->MACAddress.Address[4] = cfgParam1->LEMACAddress[4];
-    cfg->MACAddress.Address[5] = cfgParam1->LEMACAddress[5];
-    cfg->DefaultSpeed = cfgParam1->DefaultSpeed;
-    cfg->VFRSSSizeMax = cfgParam1->VFRSSSizeMax;
-    cfg->NUMANodeMap = cfgParam2->NUMANodeMap | (cfgParam2->ExtSpeedAbility << 8);
-    cfg->SpeedAbility = cfgParam2->SpeedAbility;
-    cfg->VLANFilteringCapability = cfgParam2->VLANFilteringCapability;
-    cfg->UMVSpace = cfgParam2->UMVSpace;
-    cfg->PFRSSSizeMax = cfgParam2->PFRSSSizeMaxShift ? 
-        1L << (UCHAR)(cfgParam2->PFRSSSizeMaxShift & 0x0F) :
-        cfgParam1->VFRSSSizeMax;
-    cfg->TxSpareBufSize = cfgParam2->TxSpareBufSizeDividedBy4k * 4096; // TODO: macros
 
 out:
     TraceExitResult(status);
@@ -381,11 +490,11 @@ NTSTATUS ResetTQPQueueSync(
 
     A222CmdDesc cmdDesc = {
         .opcode = A222_OPC_RESET_TQP_QUEUE,
-        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN,
     };
-    A222ResetTQPQueueCmd *resetCmd = (A222ResetTQPQueueCmd*)cmdDesc.data;
+    A222ResetTQPQueueCmd *resetCmd = (A222ResetTQPQueueCmd *)cmdDesc.data;
     resetCmd->tqpId = tqpId;
-    resetCmd->resetReq = (enabled ? 1 : 0) << 0; // TODO: macros
+    resetCmd->resetReq = enabled ? 1 : 0;
     TraceDebug(
         TraceLoggingPointer(adapter, "Adapter"),
         TraceLoggingUInt16(resetCmd->tqpId, "ResetTQPQueueCmd.TQPId"),
@@ -393,12 +502,78 @@ NTSTATUS ResetTQPQueueSync(
     );
 
     status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
-    TraceDebug(
+
+    TraceExitResult(status);
+    return status;
+}
+
+static NTSTATUS QueryTQPResetStatusSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _Out_ BOOLEAN *readyToReset
+) {
+    A222CmdDesc cmdDesc = {
+        .opcode = A222_OPC_RESET_TQP_QUEUE,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR,
+    };
+    A222ResetTQPQueueCmd *resetCmd = (A222ResetTQPQueueCmd *)cmdDesc.data;
+    resetCmd->tqpId = tqpId;
+
+    *readyToReset = FALSE;
+
+    NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+    if (NT_SUCCESS(status)) {
+        *readyToReset = (resetCmd->readyToReset & 0x01) != 0 ? TRUE : FALSE;
+    }
+
+    return status;
+}
+
+NTSTATUS ResetTQPCompleteSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId
+) {
+    TraceEntry(
         TraceLoggingPointer(adapter, "Adapter"),
-        TraceLoggingUInt16(resetCmd->tqpId, "ResetTQPQueueCmd.TQPId"),
-        TraceLoggingHexUInt8(resetCmd->resetReq, "ResetTQPQueueCmd.ResetReq"),
-        TraceLoggingHexUInt8(resetCmd->readyToReset, "ResetTQPQueueCmd.ReadyToReset")
+        TraceLoggingUInt16(tqpId, "TQPId")
     );
+
+    NTSTATUS status = ResetTQPQueueSync(adapter, tqpId, TRUE);
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    BOOLEAN ready = FALSE;
+    LARGE_INTEGER delayInterval;
+    delayInterval.QuadPart = -10000LL; // 1ms, relative
+
+    for (ULONG attempt = 0; attempt < 100; attempt++) {
+        status = QueryTQPResetStatusSync(adapter, tqpId, &ready);
+        if (!NT_SUCCESS(status)) {
+            goto out;
+        }
+        if (ready) {
+            break;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &delayInterval);
+    }
+
+    if (!ready) {
+        status = STATUS_TIMEOUT;
+        A222LogError("TQP %u reset did not become ready within 100ms\n", tqpId);
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingUInt16(tqpId, "TQPId"),
+            TraceLoggingString("TQP reset ready timeout", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
+    status = ResetTQPQueueSync(adapter, tqpId, FALSE);
+
+out:
+    TraceExitResult(status);
     return status;
 }
 
@@ -421,15 +596,63 @@ NTSTATUS SetTQPMapSync(
 
     A222CmdDesc cmdDesc = {
         .opcode = A222_OPC_SET_TQP_MAP,
-        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN,
     };
-    A222TQPMapCmd *mapCmd = (A222TQPMapCmd*)cmdDesc.data;
+    A222TQPMapCmd *mapCmd = (A222TQPMapCmd *)cmdDesc.data;
     mapCmd->tqpId = tqpId;
     mapCmd->tqpVF = tqpVF;
     mapCmd->tqpFlag = A222_TQP_MAP_ENABLE;
-    mapCmd->tqpFlag |= isPF ? 0 : A222_TQP_MAP_TYPE_VF;
+    if (!isPF) {
+        mapCmd->tqpFlag |= A222_TQP_MAP_TYPE_VF;
+    }
     mapCmd->tqpVid = tqpVid;
 
     status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+
+    TraceExitResult(status);
     return status;
+}
+
+NTSTATUS SetTQPComEnableSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN enabled
+) {
+    A222CmdDesc cmdDesc = {
+        .opcode = A222_OPC_CFG_COM_TQP_QUEUE,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN,
+    };
+    BYTE *payload = (BYTE *)cmdDesc.data;
+    *(USHORT *)&payload[0] = tqpId;
+    *(USHORT *)&payload[2] = 0; // stream_id
+    payload[4] = enabled ? 1 : 0;
+
+    return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+}
+
+NTSTATUS BindRingToVectorSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT vectorId,
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN bind
+) {
+    A222CmdDesc cmdDesc = {
+        .opcode = bind ? A222_OPC_ADD_RING_TO_VECTOR : A222_OPC_DEL_RING_FROM_VECTOR,
+        .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN,
+    };
+    BYTE *payload = (BYTE *)cmdDesc.data;
+    payload[0] = (BYTE)(vectorId & 0xFF);
+    payload[1] = 2; // TX + RX
+    USHORT txEntry = (USHORT)((A222_RING_TYPE_TX & 0x3u) |
+                              ((tqpId & 0x7FFu) << 2) |
+                              ((A222_RING_GL_TX & 0x3u) << 13));
+    USHORT rxEntry = (USHORT)((A222_RING_TYPE_RX & 0x3u) |
+                              ((tqpId & 0x7FFu) << 2) |
+                              ((A222_RING_GL_RX & 0x3u) << 13));
+    *(USHORT *)&payload[2] = txEntry;
+    *(USHORT *)&payload[4] = rxEntry;
+    payload[22] = 0; // PF vfid
+    payload[23] = (BYTE)((vectorId >> 8) & 0xFF);
+
+    return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
 }
