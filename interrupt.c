@@ -2,73 +2,313 @@
 
 #include "interrupt.h"
 #include "adapter.h"
+#include "queue.h"
 #include "trace.h"
 
-static EVT_WDF_INTERRUPT_ISR EvtInterruptIsr;
-static EVT_WDF_INTERRUPT_DPC EvtInterruptDpc;
+#define A222_STAGE2_MAX_VECTORS 2u
+#define A222_MAX_DATA_VECTOR_ID 64u
+#define A222_VECTOR0_PTP_INT_BIT (1u << 0)
 
-_Use_decl_annotations_
-static BOOLEAN EvtInterruptIsr(
-    _In_ WDFINTERRUPT wdfInterrupt,
-    _In_ ULONG MessageID
+C_ASSERT(A222_STAGE2_MAX_VECTORS >= A222_MIN_VECTOR_NUM);
+C_ASSERT(A222_STAGE2_MAX_VECTORS <= A222_MAX_INTERRUPTS);
+
+static EVT_WDF_INTERRUPT_ISR EvtMiscInterruptIsr;
+static EVT_WDF_INTERRUPT_DPC EvtMiscInterruptDpc;
+static EVT_WDF_INTERRUPT_ISR EvtDataInterruptIsr;
+static EVT_WDF_INTERRUPT_DPC EvtDataInterruptDpc;
+
+static inline ULONG A222DataVectorRegBase(
+    _In_ ULONG vectorId
 ) {
-    UNREFERENCED_PARAMETER(wdfInterrupt);
-    UNREFERENCED_PARAMETER(MessageID);
-    // A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
-    // A222_ADAPTER *adapter = interrupt->Adapter;
-    // FUCKSTUBONLY
-
-    return FALSE;
+    return A222_VECTOR_REG_BASE + (vectorId - 1u) * 4u;
 }
 
 _Use_decl_annotations_
-static VOID EvtInterruptDpc(
-    _In_ WDFINTERRUPT wdfInterrupt,
-    _In_ WDFOBJECT associatedObject
+static BOOLEAN EvtMiscInterruptIsr(
+    WDFINTERRUPT wdfInterrupt,
+    ULONG messageId
 ) {
-    UNREFERENCED_PARAMETER(wdfInterrupt);
+    UNREFERENCED_PARAMETER(messageId);
+
+    A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
+    A222_ADAPTER *adapter = interrupt->Adapter;
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return FALSE;
+    }
+
+    // Misc vector 0 does NOT auto-mask in hardware; mask immediately.
+    A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
+
+    ULONG intSts = A222ReadReg(adapter, A222_MISC_VECTOR_INT_STS);
+    ULONG cmdqSrc = A222ReadReg(adapter, A222_VECTOR0_CMDQ_SRC_REG);
+
+    ULONG resetPtpBits = intSts & (A222_VECTOR0_ALL_RESET_BITS | A222_VECTOR0_PTP_INT_BIT);
+    if (resetPtpBits != 0u) {
+        A222WriteReg(adapter, A222_MISC_RESET_STS_REG, resetPtpBits);
+    }
+
+    if ((cmdqSrc & A222_VECTOR0_RX_CMDQ_INT_BIT) != 0u) {
+        A222WriteReg(adapter, A222_VECTOR0_CMDQ_SRC_REG, cmdqSrc & ~A222_VECTOR0_RX_CMDQ_INT_BIT);
+    }
+
+    WdfInterruptQueueDpcForIsr(wdfInterrupt);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+static VOID EvtMiscInterruptDpc(
+    WDFINTERRUPT wdfInterrupt,
+    WDFOBJECT associatedObject
+) {
     UNREFERENCED_PARAMETER(associatedObject);
-    // A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
-    // A222_ADAPTER *adapter = interrupt->Adapter;
-    // FUCKSTUBONLY
+
+    A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
+    A222_ADAPTER *adapter = interrupt->Adapter;
+    if (adapter != NULL && adapter->ConfRegBase != NULL) {
+        A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
+    }
 }
 
-NTSTATUS CreateInterrupt(
-    _In_ A222_ADAPTER *adapter
+_Use_decl_annotations_
+static BOOLEAN EvtDataInterruptIsr(
+    WDFINTERRUPT wdfInterrupt,
+    ULONG messageId
+) {
+    UNREFERENCED_PARAMETER(messageId);
+
+    A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
+    A222_ADAPTER *adapter = interrupt->Adapter;
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return FALSE;
+    }
+
+    // HNS3 data vectors auto-mask to 0 in hardware on fire.
+    WdfInterruptQueueDpcForIsr(wdfInterrupt);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+static VOID EvtDataInterruptDpc(
+    WDFINTERRUPT wdfInterrupt,
+    WDFOBJECT associatedObject
+) {
+    UNREFERENCED_PARAMETER(associatedObject);
+
+    A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
+    A222_ADAPTER *adapter = interrupt->Adapter;
+    if (adapter == NULL) {
+        return;
+    }
+
+    // Vector 1 services TQP 0 (TX and RX). Leave the hardware vector masked;
+    // NetAdapterCx re-arms notification via EvtSetNotificationEnabled when its
+    // polling loop finishes draining packets.
+    if (interrupt->VectorId == 1u) {
+        A222TxQueueNotify(adapter->TxQueue0);
+        A222RxQueueNotify(adapter->RxQueue0);
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS A222CreateInterrupts(
+    A222_ADAPTER *adapter,
+    WDFCMRESLIST resourcesRaw,
+    WDFCMRESLIST resourcesTranslated
 ) {
     NTSTATUS status = STATUS_SUCCESS;
+    const ULONG maxVectors = A222_STAGE2_MAX_VECTORS;
+
     TraceEntry(
-        TraceLoggingPointer(adapter, "Adapter")
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingPointer(resourcesRaw, "ResourcesRaw"),
+        TraceLoggingPointer(resourcesTranslated, "ResourcesTranslated")
     );
 
-	WDF_OBJECT_ATTRIBUTES attributes;
-	WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, A222_INTERRUPT);
-
-	WDF_INTERRUPT_CONFIG config;
-	WDF_INTERRUPT_CONFIG_INIT(&config, EvtInterruptIsr, EvtInterruptDpc);
-
-	WDFINTERRUPT wdfInterrupt;
-    status = WdfInterruptCreate(
-        adapter->WdfDevice,
-        &config,
-        &attributes,
-        &wdfInterrupt
-    );
-    if (!NT_SUCCESS(status)) {
-        TraceError(
-            TraceLoggingPointer(adapter, "Adapter"),
-            TraceLoggingString("Failed to create interrupt", "Error"),
-            TraceLoggingNTStatus(status, "Status")
+    if (adapter->ActiveInterruptCount >= maxVectors) {
+        A222LogInfo(
+            "Interrupts already created: ActiveInterruptCount=%lu InterruptCount=%lu\n",
+            adapter->ActiveInterruptCount,
+            adapter->InterruptCount
         );
         goto out;
     }
 
-	adapter->Interrupt = A222GetInterruptContext(wdfInterrupt);
+    ULONG rawCount = WdfCmResourceListGetCount(resourcesRaw);
+    ULONG transCount = WdfCmResourceListGetCount(resourcesTranslated);
+    ULONG count = (rawCount < transCount) ? rawCount : transCount;
+    ULONG createdCount = 0u;
 
-	adapter->Interrupt->Adapter = adapter;
-	adapter->Interrupt->Handle = wdfInterrupt;
+    for (ULONG i = 0u; i < count && createdCount < maxVectors; i++) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR rawDesc =
+            WdfCmResourceListGetDescriptor(resourcesRaw, i);
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR transDesc =
+            WdfCmResourceListGetDescriptor(resourcesTranslated, i);
+
+        if (rawDesc == NULL || transDesc == NULL) {
+            continue;
+        }
+
+        if (rawDesc->Type != CmResourceTypeInterrupt ||
+            transDesc->Type != CmResourceTypeInterrupt) {
+            continue;
+        }
+
+        ULONG vecIdx = createdCount;
+        if (adapter->Interrupts[vecIdx] != NULL) {
+            createdCount++;
+            continue;
+        }
+
+        WDF_OBJECT_ATTRIBUTES attributes;
+        WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, A222_INTERRUPT);
+
+        WDF_INTERRUPT_CONFIG config;
+        if (vecIdx == 0u) {
+            WDF_INTERRUPT_CONFIG_INIT(&config, EvtMiscInterruptIsr, EvtMiscInterruptDpc);
+        } else {
+            WDF_INTERRUPT_CONFIG_INIT(&config, EvtDataInterruptIsr, EvtDataInterruptDpc);
+        }
+        config.InterruptRaw = rawDesc;
+        config.InterruptTranslated = transDesc;
+
+        WDFINTERRUPT wdfInterrupt = NULL;
+        status = WdfInterruptCreate(
+            adapter->WdfDevice,
+            &config,
+            &attributes,
+            &wdfInterrupt
+        );
+        if (!NT_SUCCESS(status)) {
+            A222LogError(
+                "WdfInterruptCreate failed for vector %lu: 0x%08lx\n",
+                vecIdx,
+                status
+            );
+            TraceError(
+                TraceLoggingPointer(adapter, "Adapter"),
+                TraceLoggingUInt32(vecIdx, "VectorId"),
+                TraceLoggingString("Failed to create interrupt", "Error"),
+                TraceLoggingNTStatus(status, "Status")
+            );
+            break;
+        }
+
+        A222_INTERRUPT *ctx = A222GetInterruptContext(wdfInterrupt);
+        ctx->Adapter = adapter;
+        ctx->Handle = wdfInterrupt;
+        ctx->VectorId = vecIdx;
+        adapter->Interrupts[vecIdx] = ctx;
+        createdCount++;
+    }
+
+    adapter->ActiveInterruptCount = createdCount;
+
+    if (!NT_SUCCESS(status)) {
+        goto out;
+    }
+
+    if (createdCount < A222_MIN_VECTOR_NUM) {
+        A222LogError(
+            "Insufficient MSI-X interrupts created: createdCount=%lu InterruptCount=%lu (need >= %u)\n",
+            createdCount,
+            adapter->InterruptCount,
+            A222_MIN_VECTOR_NUM
+        );
+        TraceError(
+            TraceLoggingPointer(adapter, "Adapter"),
+            TraceLoggingUInt32(createdCount, "CreatedCount"),
+            TraceLoggingUInt32(adapter->InterruptCount, "InterruptCount"),
+            TraceLoggingString("Insufficient MSI-X interrupts created", "Error")
+        );
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto out;
+    }
+
+    A222LogInfo(
+        "Created %lu MSI-X interrupts (InterruptCount=%lu)\n",
+        createdCount,
+        adapter->InterruptCount
+    );
+    TraceInfo(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingUInt32(createdCount, "CreatedCount"),
+        TraceLoggingUInt32(adapter->InterruptCount, "InterruptCount")
+    );
 
 out:
     TraceExitResult(status);
     return status;
+}
+
+_Use_decl_annotations_
+VOID A222EnableMiscVector(
+    A222_ADAPTER *adapter,
+    BOOLEAN enable
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return;
+    }
+
+    if (enable) {
+        A222WriteReg(adapter, A222_MISC_RESET_STS_REG, A222_VECTOR0_ALL_RESET_BITS);
+        A222WriteReg(adapter, A222_VECTOR0_CMDQ_SRC_REG, 0u);
+        A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
+    } else {
+        A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
+    }
+}
+
+_Use_decl_annotations_
+VOID A222ConfigureDataVector(
+    A222_ADAPTER *adapter,
+    ULONG vectorId
+) {
+    if (adapter == NULL ||
+        adapter->ConfRegBase == NULL ||
+        vectorId < 1u ||
+        vectorId > A222_MAX_DATA_VECTOR_ID) {
+        return;
+    }
+
+    ULONG base = A222DataVectorRegBase(vectorId);
+
+    // Mask vector before programming coalescing registers.
+    A222WriteReg(adapter, base, 0u);
+    // GL0 (RX) and GL1 (TX): 20us in 2us units on V2; RL disabled; do not touch QL.
+    A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, A222_INT_GL_50K_REG_VAL);
+    A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, A222_INT_GL_50K_REG_VAL);
+    A222WriteReg(adapter, base + A222_VECTOR_RL_OFFSET, 0u);
+}
+
+_Use_decl_annotations_
+VOID A222SetDataVectorMask(
+    A222_ADAPTER *adapter,
+    ULONG vectorId,
+    BOOLEAN enable
+) {
+    if (adapter == NULL ||
+        adapter->ConfRegBase == NULL ||
+        vectorId < 1u ||
+        vectorId > A222_MAX_DATA_VECTOR_ID) {
+        return;
+    }
+
+    A222WriteReg(adapter, A222DataVectorRegBase(vectorId), enable ? 1u : 0u);
+}
+
+_Use_decl_annotations_
+VOID A222DisableAllVectors(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return;
+    }
+
+    A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
+
+    for (ULONG vecId = 1u; vecId < adapter->ActiveInterruptCount; vecId++) {
+        if (vecId <= A222_MAX_DATA_VECTOR_ID) {
+            A222WriteReg(adapter, A222DataVectorRegBase(vecId), 0u);
+        }
+    }
 }
