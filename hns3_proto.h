@@ -658,4 +658,385 @@ static inline hns3_bool_t hns3_rx_bd_has_error(
     return HNS3_FALSE;
 }
 
+/* ---------- Stage 3: MTU/MPS, MC bitmap, TX/RX checksum, RSS, RX SG ---------- */
+
+#define HNS3_MPS_MIN                  1526u
+#define HNS3_MPS_MAX                  9728u
+#define HNS3_MTU_OVERHEAD             26u
+
+#define HNS3_TXD_L3T_NONE             0u
+#define HNS3_TXD_L3T_IPV6             1u
+#define HNS3_TXD_L3T_IPV4             2u
+#define HNS3_TXD_L4T_UNKNOWN          0u
+#define HNS3_TXD_L4T_TCP              1u
+#define HNS3_TXD_L4T_UDP              2u
+#define HNS3_TXD_L4T_SCTP             3u
+#define HNS3_TXD_L3CS_BIT             (1u << 4)
+#define HNS3_TXD_L4CS_BIT             (1u << 5)
+
+#define HNS3_RXD_UDP0_MASK            (1u << 5)
+#define HNS3_RXD_L3L4P_MASK           (1u << 11)
+#define HNS3_RXD_L3ID_SHIFT           4u
+#define HNS3_RXD_L3ID_MASK            0x0Fu
+#define HNS3_RXD_L4ID_SHIFT           8u
+#define HNS3_RXD_L4ID_MASK            0x0Fu
+#define HNS3_RXD_FRAG_MASK            (1u << 12)
+#define HNS3_RXD_L3E_MASK             (1u << 17)
+#define HNS3_RXD_L4E_MASK             (1u << 18)
+#define HNS3_RXD_OL3E_MASK            (1u << 22)
+#define HNS3_RXD_OL4E_MASK            (1u << 23)
+#define HNS3_RXD_OL4ID_SHIFT          8u
+#define HNS3_RXD_OL4ID_MASK           0x0Fu
+
+#define HNS3_RX_L3_IPV4               0u
+#define HNS3_RX_L3_IPV6               1u
+#define HNS3_RX_L3_IPV4_OPT           4u
+#define HNS3_RX_L3_IPV6_EXT           5u
+
+#define HNS3_RX_L4_UDP                0u
+#define HNS3_RX_L4_TCP                1u
+
+#define HNS3_CSUM_EVAL_NOT_CHECKED    0u
+#define HNS3_CSUM_EVAL_VALID          1u
+#define HNS3_CSUM_EVAL_INVALID        2u
+
+#define HNS3_RSS_PROTO_NONE           0x0000u
+#define HNS3_RSS_PROTO_IPV4           0x0001u
+#define HNS3_RSS_PROTO_IPV4_OPTIONS   0x0002u
+#define HNS3_RSS_PROTO_IPV6           0x0004u
+#define HNS3_RSS_PROTO_IPV6_EXT       0x0008u
+#define HNS3_RSS_PROTO_TCP            0x0010u
+#define HNS3_RSS_PROTO_UDP            0x0020u
+
+typedef struct hns3_rx_csum_result {
+    uint8_t l3_eval;
+    uint8_t l4_eval;
+    uint8_t l3_id;
+    uint8_t l4_id;
+    hns3_bool_t is_frag;
+} hns3_rx_csum_result_t;
+
+typedef struct hns3_rss_tuples {
+    uint8_t ipv4_tcp_en;
+    uint8_t ipv4_udp_en;
+    uint8_t ipv4_sctp_en;
+    uint8_t ipv4_fragment_en;
+    uint8_t ipv6_tcp_en;
+    uint8_t ipv6_udp_en;
+    uint8_t ipv6_sctp_en;
+    uint8_t ipv6_fragment_en;
+} hns3_rss_tuples_t;
+
+HNS3_STATIC_ASSERT(sizeof(hns3_rss_tuples_t) == 8, "hns3_rss_tuples_t must be 8 bytes");
+
+static inline uint32_t hns3_mtu_to_mps(uint32_t mtu) {
+    uint32_t mps;
+
+    if (mtu >= HNS3_MPS_MAX - HNS3_MTU_OVERHEAD) {
+        return HNS3_MPS_MAX;
+    }
+    mps = mtu + HNS3_MTU_OVERHEAD;
+    if (mps < HNS3_MPS_MIN) {
+        return HNS3_MPS_MIN;
+    }
+    return mps;
+}
+
+static inline hns3_bool_t hns3_mc_bitmap_update(
+    uint32_t desc1_data[6],
+    uint32_t desc2_data[6],
+    uint16_t vport_id,
+    hns3_bool_t set_bit
+) {
+    uint32_t word_idx;
+    uint32_t bit_mask;
+    uint32_t *target;
+
+    if (desc1_data == NULL || desc2_data == NULL || vport_id >= 256u) {
+        return HNS3_FALSE;
+    }
+
+    if (vport_id < 192u) {
+        word_idx = (uint32_t)vport_id >> 5;
+        bit_mask = 1u << ((uint32_t)vport_id & 31u);
+        target = &desc1_data[word_idx];
+    } else {
+        uint32_t rel = (uint32_t)vport_id - 192u;
+        word_idx = rel >> 5;
+        bit_mask = 1u << (rel & 31u);
+        target = &desc2_data[word_idx];
+    }
+
+    if (set_bit) {
+        *target |= bit_mask;
+    } else {
+        *target &= ~bit_mask;
+    }
+    return HNS3_TRUE;
+}
+
+static inline hns3_bool_t hns3_mc_bitmap_is_empty(
+    const uint32_t desc1_data[6],
+    const uint32_t desc2_data[6]
+) {
+    uint32_t i;
+
+    if (desc1_data == NULL || desc2_data == NULL) {
+        return HNS3_FALSE;
+    }
+
+    for (i = 0u; i < 6u; i++) {
+        if (desc1_data[i] != 0u || desc2_data[i] != 0u) {
+            return HNS3_FALSE;
+        }
+    }
+    return HNS3_TRUE;
+}
+
+static inline uint32_t hns3_tx_csum_encode(
+    uint8_t l3_type,
+    uint8_t l4_type,
+    hns3_bool_t l3_csum,
+    hns3_bool_t l4_csum,
+    uint16_t l2_len_bytes,
+    uint16_t l3_len_bytes,
+    uint16_t l4_len_bytes
+) {
+    hns3_bool_t do_l3 = (l3_csum && l3_type == HNS3_TXD_L3T_IPV4) ? HNS3_TRUE : HNS3_FALSE;
+    uint32_t val = 0u;
+
+    if (!do_l3 && !l4_csum) {
+        return 0u;
+    }
+
+    val |= (uint32_t)(l3_type & 0x03u);
+    if (do_l3) {
+        val |= HNS3_TXD_L3CS_BIT;
+    }
+    if (l4_csum) {
+        val |= ((uint32_t)(l4_type & 0x03u)) << 2;
+        val |= HNS3_TXD_L4CS_BIT;
+        val |= (((uint32_t)l4_len_bytes >> 2) & 0xFFu) << 24;
+    }
+    val |= (((uint32_t)l2_len_bytes >> 1) & 0xFFu) << 8;
+    val |= (((uint32_t)l3_len_bytes >> 2) & 0xFFu) << 16;
+    return val;
+}
+
+static inline hns3_bool_t hns3_is_v2_udp_csum_bug_port(uint16_t dst_port_host) {
+    return (dst_port_host == 4789u ||
+            dst_port_host == 4790u ||
+            dst_port_host == 6081u)
+               ? HNS3_TRUE
+               : HNS3_FALSE;
+}
+
+/* Accumulate 16-bit big-endian (network byte order) words into an RFC 1071
+ * ones'-complement sum. Set odd_start = HNS3_TRUE when this fragment begins at
+ * an odd byte offset relative to the start of the checksummed region. */
+static inline uint32_t hns3_csum_add_bytes(
+    uint32_t sum,
+    const uint8_t *buf,
+    uint32_t len,
+    hns3_bool_t odd_start
+) {
+    uint32_t i = 0u;
+
+    if (buf == NULL || len == 0u) {
+        return sum;
+    }
+
+    if (odd_start) {
+        sum += (uint32_t)buf[0];
+        i = 1u;
+    }
+
+    while (i + 1u < len) {
+        sum += ((uint32_t)buf[i] << 8) | (uint32_t)buf[i + 1u];
+        i += 2u;
+        if (sum >= 0x80000000u) {
+            sum = (sum & 0xFFFFu) + (sum >> 16);
+        }
+    }
+
+    if (i < len) {
+        sum += (uint32_t)buf[i] << 8;
+    }
+
+    return sum;
+}
+
+/* Fold a 32-bit RFC 1071 accumulator into a 16-bit RFC 768 UDP checksum.
+ * Byte-order convention: returns the network-order 16-bit checksum value in
+ * host integer form, so the caller writes wire bytes as:
+ *   wire[0] = (uint8_t)(res >> 8);
+ *   wire[1] = (uint8_t)(res & 0xFFu);
+ * Per RFC 768, an all-zero checksum result is mapped to 0xFFFF. */
+static inline uint16_t hns3_csum_fold_udp(uint32_t sum) {
+    uint16_t res;
+
+    while ((sum >> 16) != 0u) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    res = (uint16_t)((~sum) & 0xFFFFu);
+    return (res == 0u) ? 0xFFFFu : res;
+}
+
+static inline void hns3_rx_csum_eval(
+    uint32_t bd_base_info,
+    uint32_t l234_info,
+    uint32_t ol_info,
+    hns3_bool_t ipv4_en,
+    hns3_bool_t tcp_en,
+    hns3_bool_t udp_en,
+    hns3_rx_csum_result_t *out
+) {
+    uint8_t l3_id;
+    uint8_t l4_id;
+    uint8_t ol4_id;
+    hns3_bool_t is_frag;
+    hns3_bool_t l3_err;
+    hns3_bool_t l4_err;
+    hns3_bool_t ol_err;
+
+    if (out == NULL) {
+        return;
+    }
+
+    l3_id = (uint8_t)((l234_info >> HNS3_RXD_L3ID_SHIFT) & HNS3_RXD_L3ID_MASK);
+    l4_id = (uint8_t)((l234_info >> HNS3_RXD_L4ID_SHIFT) & HNS3_RXD_L4ID_MASK);
+    is_frag = ((l234_info & HNS3_RXD_FRAG_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+
+    out->l3_eval = HNS3_CSUM_EVAL_NOT_CHECKED;
+    out->l4_eval = HNS3_CSUM_EVAL_NOT_CHECKED;
+    out->l3_id = l3_id;
+    out->l4_id = l4_id;
+    out->is_frag = is_frag;
+
+    ol4_id = (uint8_t)((ol_info >> HNS3_RXD_OL4ID_SHIFT) & HNS3_RXD_OL4ID_MASK);
+    if ((bd_base_info & HNS3_RXD_L3L4P_MASK) == 0u || ol4_id != 0u) {
+        return;
+    }
+
+    l3_err = ((l234_info & HNS3_RXD_L3E_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    l4_err = ((l234_info & HNS3_RXD_L4E_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    ol_err = ((l234_info & (HNS3_RXD_OL3E_MASK | HNS3_RXD_OL4E_MASK)) != 0u)
+                 ? HNS3_TRUE
+                 : HNS3_FALSE;
+
+    if (ipv4_en && l3_id == HNS3_RX_L3_IPV4) {
+        out->l3_eval = l3_err ? HNS3_CSUM_EVAL_INVALID : HNS3_CSUM_EVAL_VALID;
+    }
+
+    if (!is_frag && (l3_id == HNS3_RX_L3_IPV4 || l3_id == HNS3_RX_L3_IPV6)) {
+        hns3_bool_t l4_enabled = HNS3_FALSE;
+        if (l4_id == HNS3_RX_L4_TCP) {
+            l4_enabled = tcp_en;
+        } else if (l4_id == HNS3_RX_L4_UDP) {
+            l4_enabled = udp_en;
+        }
+
+        if (l4_enabled) {
+            if (l3_err || ol_err) {
+                out->l4_eval = l4_err ? HNS3_CSUM_EVAL_INVALID : HNS3_CSUM_EVAL_NOT_CHECKED;
+            } else if (l4_err) {
+                out->l4_eval = HNS3_CSUM_EVAL_INVALID;
+            } else if (l4_id == HNS3_RX_L4_UDP &&
+                       (bd_base_info & HNS3_RXD_UDP0_MASK) != 0u) {
+                out->l4_eval = HNS3_CSUM_EVAL_NOT_CHECKED;
+            } else {
+                out->l4_eval = HNS3_CSUM_EVAL_VALID;
+            }
+        }
+    }
+}
+
+static inline uint16_t hns3_rx_hash_protocol_type(
+    uint32_t l234_info,
+    uint32_t active_rss_proto
+) {
+    uint8_t l3_id = (uint8_t)((l234_info >> HNS3_RXD_L3ID_SHIFT) & HNS3_RXD_L3ID_MASK);
+    uint8_t l4_id = (uint8_t)((l234_info >> HNS3_RXD_L4ID_SHIFT) & HNS3_RXD_L4ID_MASK);
+    hns3_bool_t is_frag = ((l234_info & HNS3_RXD_FRAG_MASK) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    uint16_t proto = HNS3_RSS_PROTO_NONE;
+
+    if (l3_id == HNS3_RX_L3_IPV4 || l3_id == HNS3_RX_L3_IPV4_OPT) {
+        if ((active_rss_proto & HNS3_RSS_PROTO_IPV4) == 0u) {
+            return HNS3_RSS_PROTO_NONE;
+        }
+        proto = HNS3_RSS_PROTO_IPV4;
+    } else if (l3_id == HNS3_RX_L3_IPV6 || l3_id == HNS3_RX_L3_IPV6_EXT) {
+        if ((active_rss_proto & HNS3_RSS_PROTO_IPV6) == 0u) {
+            return HNS3_RSS_PROTO_NONE;
+        }
+        proto = HNS3_RSS_PROTO_IPV6;
+    } else {
+        return HNS3_RSS_PROTO_NONE;
+    }
+
+    if (!is_frag) {
+        if (l4_id == HNS3_RX_L4_TCP && (active_rss_proto & HNS3_RSS_PROTO_TCP) != 0u) {
+            proto |= HNS3_RSS_PROTO_TCP;
+        } else if (l4_id == HNS3_RX_L4_UDP && (active_rss_proto & HNS3_RSS_PROTO_UDP) != 0u) {
+            proto |= HNS3_RSS_PROTO_UDP;
+        }
+    }
+
+    return proto;
+}
+
+static inline void hns3_rss_build_tuples(
+    uint32_t rss_proto,
+    hns3_rss_tuples_t *out
+) {
+    if (out == NULL) {
+        return;
+    }
+
+    HNS3_MEMZERO(out, sizeof(*out));
+
+    if ((rss_proto & HNS3_RSS_PROTO_IPV4) != 0u) {
+        out->ipv4_tcp_en      = ((rss_proto & HNS3_RSS_PROTO_TCP) != 0u) ? 0x0Fu : 0x0Cu;
+        out->ipv4_udp_en      = ((rss_proto & HNS3_RSS_PROTO_UDP) != 0u) ? 0x0Fu : 0x0Cu;
+        out->ipv4_sctp_en     = 0x0Cu;
+        out->ipv4_fragment_en = 0x0Cu;
+    }
+
+    if ((rss_proto & HNS3_RSS_PROTO_IPV6) != 0u) {
+        out->ipv6_tcp_en      = ((rss_proto & HNS3_RSS_PROTO_TCP) != 0u) ? 0x0Fu : 0x0Cu;
+        out->ipv6_udp_en      = ((rss_proto & HNS3_RSS_PROTO_UDP) != 0u) ? 0x0Fu : 0x0Cu;
+        out->ipv6_sctp_en     = 0x0Cu;
+        out->ipv6_fragment_en = 0x0Cu;
+    }
+}
+
+static inline hns3_bool_t hns3_rx_validate_sg_lengths(
+    const uint16_t *bd_sizes,
+    uint16_t bd_count,
+    uint16_t pkt_len,
+    uint16_t rx_buf_size,
+    uint16_t max_frame_len
+) {
+    uint32_t sum = 0u;
+    uint16_t k;
+
+    if (bd_sizes == NULL || bd_count == 0u ||
+        pkt_len == 0u || pkt_len > max_frame_len ||
+        rx_buf_size == 0u) {
+        return HNS3_FALSE;
+    }
+
+    for (k = 0u; k < bd_count; k++) {
+        if (bd_sizes[k] == 0u || bd_sizes[k] > rx_buf_size) {
+            return HNS3_FALSE;
+        }
+        sum += (uint32_t)bd_sizes[k];
+        if (sum > (uint32_t)pkt_len) {
+            return HNS3_FALSE;
+        }
+    }
+
+    return (sum == (uint32_t)pkt_len) ? HNS3_TRUE : HNS3_FALSE;
+}
+
 #endif /* HNS3_PROTO_H */

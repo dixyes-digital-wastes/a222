@@ -587,6 +587,515 @@ static void test_ring_and_descriptor_helpers(void) {
     ASSERT_TRUE(hns3_rx_bd_has_error(HNS3_RXD_ERR_DROP_MASK, 100u, 2048u));
 }
 
+static void test_mtu_to_mps_and_jumbo_pkt_buf(void) {
+    /* Clamping & overflow protection */
+    ASSERT_EQ(hns3_mtu_to_mps(0u), HNS3_MPS_MIN);
+    ASSERT_EQ(hns3_mtu_to_mps(68u), HNS3_MPS_MIN);
+    ASSERT_EQ(hns3_mtu_to_mps(1499u), HNS3_MPS_MIN);
+    ASSERT_EQ(hns3_mtu_to_mps(1500u), 1526u);
+    ASSERT_EQ(hns3_mtu_to_mps(4074u), 4100u);
+    ASSERT_EQ(hns3_mtu_to_mps(9000u), 9026u);
+    ASSERT_EQ(hns3_mtu_to_mps(9702u), HNS3_MPS_MAX);
+    ASSERT_EQ(hns3_mtu_to_mps(9703u), HNS3_MPS_MAX);
+    ASSERT_EQ(hns3_mtu_to_mps(65535u), HNS3_MPS_MAX);
+    ASSERT_EQ(hns3_mtu_to_mps(0xFFFFFFFFu), HNS3_MPS_MAX);
+
+    /* D920L11 A222 (DCB) and A221 (non-DCB) packet buffer split across jumbo MTUs */
+    static const uint32_t mtus[] = { 1500u, 4074u, 9000u, 9702u };
+    for (size_t i = 0; i < sizeof(mtus) / sizeof(mtus[0]); i++) {
+        uint32_t mps = hns3_mtu_to_mps(mtus[i]);
+        hns3_pkt_buf_cfg_t cfg_a222;
+        hns3_pkt_buf_cfg_t cfg_a221;
+
+        ASSERT_EQ(mps, mtus[i] + HNS3_MTU_OVERHEAD);
+
+        /* A222 (port 0, DCB): Buf=16224<<7, Tx=426<<7, Dv=280<<7 */
+        ASSERT_TRUE(hns3_calc_pkt_buf(16224u << 7, 426u << 7, 280u << 7, mps, HNS3_TRUE, &cfg_a222));
+        ASSERT_EQ(cfg_a222.tx_buf_units[0], 0x81AAu);
+        ASSERT_EQ(cfg_a222.send_dcb_wl, HNS3_TRUE);
+        ASSERT_TRUE(cfg_a222.rx_priv_units[0] > 0x8000u);
+
+        /* A221 (port 1, non-DCB): Buf=632<<7, Tx=284<<7, Dv=200<<7 (rx_all = 44544 B) */
+        ASSERT_TRUE(hns3_calc_pkt_buf(632u << 7, 284u << 7, 200u << 7, mps, HNS3_FALSE, &cfg_a221));
+        ASSERT_EQ(cfg_a221.tx_buf_units[0], 0x811Cu);
+        ASSERT_EQ(cfg_a221.rx_shared_units, 0x815Cu);
+        ASSERT_EQ(cfg_a221.send_dcb_wl, HNS3_FALSE);
+        ASSERT_TRUE(cfg_a221.rx_com_wl_high > cfg_a221.rx_com_wl_low);
+    }
+}
+
+static void test_mc_bitmap(void) {
+    uint32_t d1[6];
+    uint32_t d2[6];
+    memset(d1, 0, sizeof(d1));
+    memset(d2, 0, sizeof(d2));
+
+    ASSERT_TRUE(hns3_mc_bitmap_is_empty(d1, d2));
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(NULL, d2));
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(d1, NULL));
+
+    /* Invalid args */
+    ASSERT_TRUE(!hns3_mc_bitmap_update(NULL, d2, 0u, HNS3_TRUE));
+    ASSERT_TRUE(!hns3_mc_bitmap_update(d1, NULL, 0u, HNS3_TRUE));
+    ASSERT_TRUE(!hns3_mc_bitmap_update(d1, d2, 256u, HNS3_TRUE));
+    ASSERT_TRUE(!hns3_mc_bitmap_update(d1, d2, 0xFFFFu, HNS3_TRUE));
+    ASSERT_TRUE(hns3_mc_bitmap_is_empty(d1, d2));
+
+    /* Boundary vports: 0, 191, 192, 255 */
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 0u, HNS3_TRUE));
+    ASSERT_EQ(d1[0], 0x00000001u);
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(d1, d2));
+
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 191u, HNS3_TRUE));
+    ASSERT_EQ(d1[5], 0x80000000u);
+
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 192u, HNS3_TRUE));
+    ASSERT_EQ(d2[0], 0x00000001u);
+
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 255u, HNS3_TRUE));
+    ASSERT_EQ(d2[1], 0x80000000u);
+
+    /* Shared vport preservation: clearing PF (0) keeps other vports intact */
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 0u, HNS3_FALSE));
+    ASSERT_EQ(d1[0], 0u);
+    ASSERT_EQ(d1[5], 0x80000000u);
+    ASSERT_EQ(d2[0], 0x00000001u);
+    ASSERT_EQ(d2[1], 0x80000000u);
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(d1, d2));
+
+    /* Clear remaining bits */
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 191u, HNS3_FALSE));
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 192u, HNS3_FALSE));
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(d1, d2));
+    ASSERT_TRUE(hns3_mc_bitmap_update(d1, d2, 255u, HNS3_FALSE));
+    ASSERT_TRUE(hns3_mc_bitmap_is_empty(d1, d2));
+
+    /* Non-zero bits in desc2[2..5] also make bitmap non-empty */
+    d2[5] = 1u;
+    ASSERT_TRUE(!hns3_mc_bitmap_is_empty(d1, d2));
+    d2[5] = 0u;
+    ASSERT_TRUE(hns3_mc_bitmap_is_empty(d1, d2));
+}
+
+static void test_tx_csum_encode(void) {
+    /* No checksum requested -> 0 */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_TCP,
+                                  HNS3_FALSE, HNS3_FALSE, 14u, 20u, 20u),
+              0u);
+
+    /* IPv4 + TCP (14B Eth -> 7, 20B IPv4 -> 5, 20B TCP -> 5) */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_TCP,
+                                  HNS3_TRUE, HNS3_TRUE, 14u, 20u, 20u),
+              0x05050736u);
+
+    /* IPv4 + UDP (14B Eth -> 7, 20B IPv4 -> 5, 8B UDP -> 2) */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_UDP,
+                                  HNS3_TRUE, HNS3_TRUE, 14u, 20u, 8u),
+              0x0205073Au);
+
+    /* IPv6 + TCP (14B Eth -> 7, 40B IPv6 -> 10, 20B TCP -> 5; L3CS must stay 0 even if l3_csum=true) */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV6, HNS3_TXD_L4T_TCP,
+                                  HNS3_FALSE, HNS3_TRUE, 14u, 40u, 20u),
+              0x050A0725u);
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV6, HNS3_TXD_L4T_TCP,
+                                  HNS3_TRUE, HNS3_TRUE, 14u, 40u, 20u),
+              0x050A0725u);
+
+    /* IPv6 + UDP (14B Eth -> 7, 40B IPv6 -> 10, 8B UDP -> 2) */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV6, HNS3_TXD_L4T_UDP,
+                                  HNS3_FALSE, HNS3_TRUE, 14u, 40u, 8u),
+              0x020A0729u);
+
+    /* IPv6 with l3_csum=true and l4_csum=false has no L3 checksum to offload -> 0 */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV6, HNS3_TXD_L4T_UNKNOWN,
+                                  HNS3_TRUE, HNS3_FALSE, 14u, 40u, 0u),
+              0u);
+
+    /* IPv4-only (L4T/L4CS/L4LEN must be 0 even if non-zero l4 args passed) */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_UDP,
+                                  HNS3_TRUE, HNS3_FALSE, 14u, 20u, 8u),
+              0x00050712u);
+
+    /* VLAN L2 = 18B -> L2LEN = 9 */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_TCP,
+                                  HNS3_TRUE, HNS3_TRUE, 18u, 20u, 20u),
+              0x05050936u);
+
+    /* IPv4 with options L3 = 24B -> L3LEN = 6 */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_TCP,
+                                  HNS3_TRUE, HNS3_TRUE, 14u, 24u, 20u),
+              0x05060736u);
+
+    /* TCP with options L4 = 32B -> L4LEN = 8 */
+    ASSERT_EQ(hns3_tx_csum_encode(HNS3_TXD_L3T_IPV4, HNS3_TXD_L4T_TCP,
+                                  HNS3_TRUE, HNS3_TRUE, 14u, 20u, 32u),
+              0x08050736u);
+}
+
+static void test_v2_udp_csum_bug_ports(void) {
+    ASSERT_TRUE(hns3_is_v2_udp_csum_bug_port(4789u));
+    ASSERT_TRUE(hns3_is_v2_udp_csum_bug_port(4790u));
+    ASSERT_TRUE(hns3_is_v2_udp_csum_bug_port(6081u));
+
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(0u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(53u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(443u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(4788u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(4791u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(6080u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(6082u));
+    ASSERT_TRUE(!hns3_is_v2_udp_csum_bug_port(65535u));
+}
+
+static void test_sw_udp_checksum_ipv4_ipv6_and_sg(void) {
+    /*
+     * Real IPv4 UDP packet (src 192.168.1.1:12345 -> dst 192.168.1.2:4789,
+     * odd payload "hello", UDP len = 13). Expected RFC 768 checksum = 0xF5BF.
+     */
+    const uint8_t ipv4_pseudo[12] = {
+        192u, 168u, 1u, 1u,
+        192u, 168u, 1u, 2u,
+        0u, 17u,
+        0u, 13u
+    };
+    uint8_t ipv4_udp[13] = {
+        0x30u, 0x39u, /* src port 12345 */
+        0x12u, 0xB5u, /* dst port 4789 (VXLAN) */
+        0x00u, 0x0Du, /* len 13 */
+        0x00u, 0x00u, /* csum placeholder */
+        'h', 'e', 'l', 'l', 'o'
+    };
+
+    uint32_t sum = hns3_csum_add_bytes(0u, ipv4_pseudo, (uint32_t)sizeof(ipv4_pseudo), HNS3_FALSE);
+    sum = hns3_csum_add_bytes(sum, ipv4_udp, (uint32_t)sizeof(ipv4_udp), HNS3_FALSE);
+    uint16_t csum_v4 = hns3_csum_fold_udp(sum);
+    ASSERT_EQ(csum_v4, 0xF5BFu);
+
+    /* Same IPv4 UDP packet split across odd-length SG fragments: 3 + 5 + 1 + 4 = 13 */
+    uint32_t sg_sum = hns3_csum_add_bytes(0u, ipv4_pseudo, 12u, HNS3_FALSE);
+    sg_sum = hns3_csum_add_bytes(sg_sum, &ipv4_udp[0], 3u, HNS3_FALSE);
+    sg_sum = hns3_csum_add_bytes(sg_sum, &ipv4_udp[3], 5u, HNS3_TRUE);
+    sg_sum = hns3_csum_add_bytes(sg_sum, &ipv4_udp[8], 1u, HNS3_FALSE);
+    sg_sum = hns3_csum_add_bytes(sg_sum, &ipv4_udp[9], 4u, HNS3_TRUE);
+    ASSERT_EQ(hns3_csum_fold_udp(sg_sum), 0xF5BFu);
+
+    /* Write checksum in wire (network big-endian) order and verify RFC 1071 round-trip */
+    ipv4_udp[6] = (uint8_t)(csum_v4 >> 8);
+    ipv4_udp[7] = (uint8_t)(csum_v4 & 0xFFu);
+    uint32_t verify_v4 = hns3_csum_add_bytes(0u, ipv4_pseudo, 12u, HNS3_FALSE);
+    verify_v4 = hns3_csum_add_bytes(verify_v4, ipv4_udp, 13u, HNS3_FALSE);
+    while ((verify_v4 >> 16) != 0u) {
+        verify_v4 = (verify_v4 & 0xFFFFu) + (verify_v4 >> 16);
+    }
+    ASSERT_EQ(verify_v4, 0xFFFFu);
+
+    /* NDIS TX checksum offload pre-fills udp[6..7] with the 1's-complement
+     * pseudo-header sum (without final inversion); folding over UDP bytes alone
+     * must produce the exact same final wire checksum 0xF5BF. */
+    uint32_t ph_sum = hns3_csum_add_bytes(0u, ipv4_pseudo, 12u, HNS3_FALSE);
+    while ((ph_sum >> 16) != 0u) {
+        ph_sum = (ph_sum & 0xFFFFu) + (ph_sum >> 16);
+    }
+    uint8_t ndis_udp[13];
+    memcpy(ndis_udp, ipv4_udp, sizeof(ndis_udp));
+    ndis_udp[6] = (uint8_t)((ph_sum >> 8) & 0xFFu);
+    ndis_udp[7] = (uint8_t)(ph_sum & 0xFFu);
+    uint32_t ndis_sum = hns3_csum_add_bytes(0u, ndis_udp, (uint32_t)sizeof(ndis_udp), HNS3_FALSE);
+    ASSERT_EQ(hns3_csum_fold_udp(ndis_sum), 0xF5BFu);
+
+    /*
+     * Real IPv6 UDP packet (2001:db8::1:54321 -> 2001:db8::2:6081,
+     * odd payload 0xAA 0xBB 0xCC, UDP len = 11). Expected checksum = 0x41B4.
+     */
+    const uint8_t ipv6_pseudo[40] = {
+        0x20u, 0x01u, 0x0Du, 0xB8u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x01u,
+        0x20u, 0x01u, 0x0Du, 0xB8u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0x02u,
+        0u, 0u, 0u, 11u,
+        0u, 0u, 0u, 17u
+    };
+    uint8_t ipv6_udp[11] = {
+        0xD4u, 0x31u, /* src port 54321 */
+        0x17u, 0xC1u, /* dst port 6081 (Geneve) */
+        0x00u, 0x0Bu, /* len 11 */
+        0x00u, 0x00u, /* csum placeholder */
+        0xAAu, 0xBBu, 0xCCu
+    };
+
+    uint32_t sum6 = hns3_csum_add_bytes(0u, ipv6_pseudo, (uint32_t)sizeof(ipv6_pseudo), HNS3_FALSE);
+    sum6 = hns3_csum_add_bytes(sum6, ipv6_udp, (uint32_t)sizeof(ipv6_udp), HNS3_FALSE);
+    uint16_t csum_v6 = hns3_csum_fold_udp(sum6);
+    ASSERT_EQ(csum_v6, 0x41B4u);
+
+    /* Same IPv6 UDP split across odd-length SG fragments: 1 + 2 + 3 + 5 = 11 */
+    uint32_t sg_sum6 = hns3_csum_add_bytes(0u, ipv6_pseudo, 40u, HNS3_FALSE);
+    sg_sum6 = hns3_csum_add_bytes(sg_sum6, &ipv6_udp[0], 1u, HNS3_FALSE);
+    sg_sum6 = hns3_csum_add_bytes(sg_sum6, &ipv6_udp[1], 2u, HNS3_TRUE);
+    sg_sum6 = hns3_csum_add_bytes(sg_sum6, &ipv6_udp[3], 3u, HNS3_TRUE);
+    sg_sum6 = hns3_csum_add_bytes(sg_sum6, &ipv6_udp[6], 5u, HNS3_FALSE);
+    ASSERT_EQ(hns3_csum_fold_udp(sg_sum6), 0x41B4u);
+
+    /* RFC 1071 verify round-trip for IPv6 UDP */
+    ipv6_udp[6] = (uint8_t)(csum_v6 >> 8);
+    ipv6_udp[7] = (uint8_t)(csum_v6 & 0xFFu);
+    uint32_t verify_v6 = hns3_csum_add_bytes(0u, ipv6_pseudo, 40u, HNS3_FALSE);
+    verify_v6 = hns3_csum_add_bytes(verify_v6, ipv6_udp, 11u, HNS3_FALSE);
+    while ((verify_v6 >> 16) != 0u) {
+        verify_v6 = (verify_v6 & 0xFFFFu) + (verify_v6 >> 16);
+    }
+    ASSERT_EQ(verify_v6, 0xFFFFu);
+
+    /* Zero checksum result must map to 0xFFFF per RFC 768 */
+    ASSERT_EQ(hns3_csum_fold_udp(0xFFFFu), 0xFFFFu);
+    ASSERT_EQ(hns3_csum_fold_udp(0x0001FFFEu), 0xFFFFu);
+    const uint8_t zero_pkt[4] = { 0x12u, 0x34u, 0xEDu, 0xCBu }; /* 0x1234 + 0xEDCB = 0xFFFF */
+    ASSERT_EQ(hns3_csum_fold_udp(hns3_csum_add_bytes(0u, zero_pkt, 4u, HNS3_FALSE)), 0xFFFFu);
+
+    /* NULL/empty buffer leaves sum unchanged */
+    ASSERT_EQ(hns3_csum_add_bytes(0x1234u, NULL, 10u, HNS3_FALSE), 0x1234u);
+    ASSERT_EQ(hns3_csum_add_bytes(0x1234u, zero_pkt, 0u, HNS3_TRUE), 0x1234u);
+}
+
+static uint32_t make_rx_l234(uint8_t l3_id, uint8_t l4_id, uint32_t flags) {
+    return (((uint32_t)(l3_id & HNS3_RXD_L3ID_MASK)) << HNS3_RXD_L3ID_SHIFT) |
+           (((uint32_t)(l4_id & HNS3_RXD_L4ID_MASK)) << HNS3_RXD_L4ID_SHIFT) |
+           flags;
+}
+
+static void test_rx_csum_eval(void) {
+    hns3_rx_csum_result_t r;
+    const uint32_t base_parsed = HNS3_RXD_VLD_MASK | HNS3_RXD_FE_MASK | HNS3_RXD_L3L4P_MASK;
+
+    /* NULL out safe */
+    hns3_rx_csum_eval(base_parsed, make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, NULL);
+
+    /* L3L4P == 0 -> NotChecked */
+    hns3_rx_csum_eval(HNS3_RXD_VLD_MASK | HNS3_RXD_FE_MASK,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l3_id, HNS3_RX_L3_IPV4);
+    ASSERT_EQ(r.l4_id, HNS3_RX_L4_TCP);
+    ASSERT_EQ(r.is_frag, HNS3_FALSE);
+
+    /* OL4ID != 0 (tunneled) -> NotChecked */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u),
+                      (1u << HNS3_RXD_OL4ID_SHIFT),
+                      HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    /* IPv4 + TCP valid */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_VALID);
+
+    /* IPv4 + TCP invalid L4 */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, HNS3_RXD_L4E_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_INVALID);
+
+    /* IPv4 + UDP valid, invalid, and UDP0 */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_VALID);
+
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, HNS3_RXD_L4E_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_INVALID);
+
+    hns3_rx_csum_eval(base_parsed | HNS3_RXD_UDP0_MASK,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    /* IPv6 + TCP / UDP valid (L3 always NotChecked for IPv6) */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_VALID);
+
+    /* Fragment: IPv4 L3 valid, L4 NotChecked */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, HNS3_RXD_FRAG_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.is_frag, HNS3_TRUE);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    /* L3E blocks L4 valid (L4E=0 -> NotChecked; L4E=1 -> Invalid) */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, HNS3_RXD_L3E_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_INVALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP,
+                                   HNS3_RXD_L3E_MASK | HNS3_RXD_L4E_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_INVALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_INVALID);
+
+    /* OL3E/OL4E also block L4 valid */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_UDP, HNS3_RXD_OL3E_MASK),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    /* Offload disabled gating */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_FALSE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_VALID);
+
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_FALSE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_FALSE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_VALID);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+
+    /* Conservative: IPV4_OPT (4) -> NotChecked */
+    hns3_rx_csum_eval(base_parsed,
+                      make_rx_l234(HNS3_RX_L3_IPV4_OPT, HNS3_RX_L4_TCP, 0u),
+                      0u, HNS3_TRUE, HNS3_TRUE, HNS3_TRUE, &r);
+    ASSERT_EQ(r.l3_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+    ASSERT_EQ(r.l4_eval, HNS3_CSUM_EVAL_NOT_CHECKED);
+}
+
+static void test_rss_hash_protocol_and_tuples(void) {
+    const uint32_t all_4tuple = HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_IPV6 |
+                                HNS3_RSS_PROTO_TCP  | HNS3_RSS_PROTO_UDP;
+    const uint32_t all_2tuple = HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_IPV6;
+
+    /* 4-tuple active */
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_TCP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_UDP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4_OPT, HNS3_RX_L4_TCP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_TCP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, 5u /* ICMP */, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV4);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, HNS3_RXD_FRAG_MASK), all_4tuple),
+              HNS3_RSS_PROTO_IPV4);
+
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_TCP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV6 | HNS3_RSS_PROTO_TCP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_UDP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV6 | HNS3_RSS_PROTO_UDP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6_EXT, HNS3_RX_L4_UDP, 0u), all_4tuple),
+              HNS3_RSS_PROTO_IPV6 | HNS3_RSS_PROTO_UDP);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_UDP, HNS3_RXD_FRAG_MASK), all_4tuple),
+              HNS3_RSS_PROTO_IPV6);
+
+    /* ARP (L3ID=2) -> NONE */
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(2u, 0u, 0u), all_4tuple),
+              HNS3_RSS_PROTO_NONE);
+
+    /* 2-tuple active: L4 not requested -> report L3 only */
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u), all_2tuple),
+              HNS3_RSS_PROTO_IPV4);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_UDP, 0u), all_2tuple),
+              HNS3_RSS_PROTO_IPV6);
+
+    /* Selective: IPv4 + TCP only */
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_UDP, 0u),
+                                         HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_TCP),
+              HNS3_RSS_PROTO_IPV4);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV6, HNS3_RX_L4_TCP, 0u),
+                                         HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_TCP),
+              HNS3_RSS_PROTO_NONE);
+    ASSERT_EQ(hns3_rx_hash_protocol_type(make_rx_l234(HNS3_RX_L3_IPV4, HNS3_RX_L4_TCP, 0u),
+                                         HNS3_RSS_PROTO_NONE),
+              HNS3_RSS_PROTO_NONE);
+
+    /* Tuple builder (0x0D02) */
+    hns3_rss_tuples_t t;
+    ASSERT_EQ(sizeof(t), 8u);
+
+    hns3_rss_build_tuples(all_4tuple, &t);
+    ASSERT_EQ(t.ipv4_tcp_en, 0x0Fu);
+    ASSERT_EQ(t.ipv4_udp_en, 0x0Fu);
+    ASSERT_EQ(t.ipv4_sctp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_fragment_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_tcp_en, 0x0Fu);
+    ASSERT_EQ(t.ipv6_udp_en, 0x0Fu);
+    ASSERT_EQ(t.ipv6_sctp_en, 0x0Cu); /* No port bits on V2 */
+    ASSERT_EQ(t.ipv6_fragment_en, 0x0Cu);
+
+    hns3_rss_build_tuples(all_2tuple, &t);
+    ASSERT_EQ(t.ipv4_tcp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_udp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_sctp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_fragment_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_tcp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_udp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_sctp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_fragment_en, 0x0Cu);
+
+    hns3_rss_build_tuples(HNS3_RSS_PROTO_IPV4 | HNS3_RSS_PROTO_TCP, &t);
+    ASSERT_EQ(t.ipv4_tcp_en, 0x0Fu);
+    ASSERT_EQ(t.ipv4_udp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_sctp_en, 0x0Cu);
+    ASSERT_EQ(t.ipv4_fragment_en, 0x0Cu);
+    ASSERT_EQ(t.ipv6_tcp_en, 0x00u);
+    ASSERT_EQ(t.ipv6_udp_en, 0x00u);
+    ASSERT_EQ(t.ipv6_sctp_en, 0x00u);
+    ASSERT_EQ(t.ipv6_fragment_en, 0x00u);
+
+    hns3_rss_build_tuples(HNS3_RSS_PROTO_NONE, &t);
+    ASSERT_EQ(t.ipv4_tcp_en, 0x00u);
+    ASSERT_EQ(t.ipv6_fragment_en, 0x00u);
+}
+
+static void test_rx_validate_sg_lengths(void) {
+    const uint16_t sg_1bd[1] = { 1514u };
+    const uint16_t sg_3bd[3] = { 4096u, 4096u, 822u };
+    const uint16_t sg_5bd[5] = { 2048u, 2048u, 2048u, 2048u, 822u };
+    const uint16_t sg_zero[3] = { 2048u, 0u, 822u };
+    const uint16_t sg_over[2] = { 2049u, 100u };
+
+    /* Valid 1-BD, 3-BD (9014B @ 4096B), and 5-BD (9014B @ 2048B) */
+    ASSERT_TRUE(hns3_rx_validate_sg_lengths(sg_1bd, 1u, 1514u, 2048u, 1526u));
+    ASSERT_TRUE(hns3_rx_validate_sg_lengths(sg_3bd, 3u, 9014u, 4096u, 9026u));
+    ASSERT_TRUE(hns3_rx_validate_sg_lengths(sg_5bd, 5u, 9014u, 2048u, 9026u));
+
+    /* Mismatched sums */
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_3bd, 3u, 9015u, 4096u, 9026u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_3bd, 3u, 9013u, 4096u, 9026u));
+
+    /* Zero-size BD & oversize BD */
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_zero, 3u, 2870u, 2048u, 9026u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_over, 2u, 2149u, 2048u, 9026u));
+
+    /* Invalid header/edge args */
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(NULL, 1u, 64u, 2048u, 1526u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_1bd, 0u, 1514u, 2048u, 1526u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_1bd, 1u, 0u, 2048u, 1526u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_1bd, 1u, 1514u, 2048u, 1500u));
+    ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_1bd, 1u, 1514u, 0u, 1526u));
+}
+
 int main(void) {
     RUN_TEST(test_struct_layout);
     RUN_TEST(test_csq_next_index);
@@ -607,6 +1116,14 @@ int main(void) {
     RUN_TEST(test_speed_conversions);
     RUN_TEST(test_vector_and_rss_encoders);
     RUN_TEST(test_ring_and_descriptor_helpers);
+    RUN_TEST(test_mtu_to_mps_and_jumbo_pkt_buf);
+    RUN_TEST(test_mc_bitmap);
+    RUN_TEST(test_tx_csum_encode);
+    RUN_TEST(test_v2_udp_csum_bug_ports);
+    RUN_TEST(test_sw_udp_checksum_ipv4_ipv6_and_sg);
+    RUN_TEST(test_rx_csum_eval);
+    RUN_TEST(test_rss_hash_protocol_and_tuples);
+    RUN_TEST(test_rx_validate_sg_lengths);
 
     TEST_SUMMARY();
     return tf_tests_failed == 0 ? 0 : 1;
