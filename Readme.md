@@ -36,9 +36,15 @@ drvload a222.inf
 msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
 ```
 
-纯 C 协议单测在 Linux / WSL 下跑：
+纯 C 协议单测：
+
+```cmd
+:: Windows (Developer Command Prompt, nmake + cl)
+cd tests && nmake /nologo /f Makefile.nmake test
+```
 
 ```bash
+# Linux / WSL (gcc + qemu-aarch64)
 make -C tests test test-arm64
 ```
 

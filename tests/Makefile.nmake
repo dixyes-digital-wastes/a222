@@ -1,0 +1,18 @@
+CC = cl
+BUILD_DIR = build
+TEST_BIN = $(BUILD_DIR)\test_proto.exe
+TEST_OBJ = $(BUILD_DIR)\test_proto.obj
+
+CFLAGS = /nologo /std:c11 /W4 /WX /utf-8 /I..
+
+all: test
+
+$(TEST_BIN): test_proto.c test_framework.h ..\hns3_proto.h
+	@if not exist $(BUILD_DIR) mkdir $(BUILD_DIR)
+	$(CC) $(CFLAGS) /Fo$(TEST_OBJ) /Fe$(TEST_BIN) test_proto.c
+
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
+clean:
+	@if exist $(BUILD_DIR) rmdir /s /q $(BUILD_DIR)
