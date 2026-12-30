@@ -136,7 +136,7 @@ static NTSTATUS RegisterScatterGatherDma(
 
     WDF_DMA_ENABLER_CONFIG dmaEnablerConfig;
     WDF_DMA_ENABLER_CONFIG_INIT(
-        &dmaEnablerConfig, WdfDmaProfileScatterGather64, A222_MAX_MTU);
+        &dmaEnablerConfig, WdfDmaProfileScatterGather64, A222_MAX_DMA_TRANSFER_SIZE);
     dmaEnablerConfig.Flags |= WDF_DMA_ENABLER_CONFIG_REQUIRE_SINGLE_TRANSFER;
     dmaEnablerConfig.WdmDmaVersionOverride = 3;
 
@@ -303,6 +303,9 @@ static NTSTATUS InitializeHardware(
         );
         goto out;
     }
+
+    // Defensively wait for any in-progress PF/Global reset to finish before touching CSQ.
+    (VOID)A222WaitHwResetDone(adapter, 5000u);
 
     // hclge_comm_cmd_queue_init
     status = InitCommandQueue(adapter);
@@ -606,6 +609,12 @@ static NTSTATUS InitializeHardware(
         }
     }
 
+    status = A222CreateResetWorkItem(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222CreateResetWorkItem failed: 0x%08lx\n", status);
+        goto out;
+    }
+
     status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
         A222LogError("A222InitHardwarePf failed: 0x%08lx\n", status);
@@ -616,6 +625,10 @@ static NTSTATUS InitializeHardware(
         );
         goto out;
     }
+
+    adapter->HardwareInitialized = TRUE;
+    adapter->Suspended = FALSE;
+    adapter->InD0 = TRUE;
 
     A222EnableMiscVector(adapter, TRUE);
 
@@ -672,24 +685,50 @@ static NTSTATUS ReleaseHardware(
 ) {
     NTSTATUS status = STATUS_SUCCESS;
 
-    A222StopLinkMonitor(adapter);
     A222DisableAllVectors(adapter);
     KeFlushQueuedDpcs();
+    A222DeleteResetWorkItem(adapter);
+    A222StopLinkMonitor(adapter);
 
     if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
-        (VOID)A222SetMacMode(adapter, FALSE);
+        if (!adapter->Suspended && InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
+            (VOID)A222SetMacMode(adapter, FALSE);
+        }
         StopCommandQueue(adapter);
     } else if (adapter->ConfRegBase != NULL) {
         StopCommandQueue(adapter);
     }
-    if (adapter->DmaEnabler != NULL) {
-        WdfObjectDelete(adapter->DmaEnabler);
-        adapter->DmaEnabler = NULL;
+    {
+        WDFDMAENABLER dmaEnabler = (WDFDMAENABLER)InterlockedExchangePointer(
+            (PVOID volatile *)&adapter->DmaEnabler,
+            NULL
+        );
+        if (dmaEnabler != NULL) {
+            WdfObjectDelete(dmaEnabler);
+        }
     }
     if (adapter->ConfRegBase != NULL) {
         MmUnmapIoSpace(adapter->ConfRegBase, A222_CONF_REG_SIZE);
         adapter->ConfRegBase = NULL;
     }
+
+    InterlockedExchange(&adapter->PendingResetBits, 0);
+    InterlockedExchange(&adapter->ResetInProgress, 0);
+    adapter->HardwareInitialized = FALSE;
+    adapter->Suspended = FALSE;
+    adapter->InD0 = FALSE;
+    adapter->PhyLinkUp = FALSE;
+    adapter->MacEnabled = FALSE;
+    adapter->ActiveQueueStartCount = 0u;
+    adapter->McAddrCount = 0u;
+    adapter->McTableOverflow = FALSE;
+    RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+    adapter->PromiscUc = FALSE;
+    adapter->PromiscMc = FALSE;
+    adapter->PromiscBc = FALSE;
+    adapter->RssIndirInitialized = FALSE;
+    WriteBooleanNoFence(&adapter->RssEnabled, FALSE);
+    WriteULongNoFence(&adapter->RssProtocolType, 0u);
 
     return status;
 }

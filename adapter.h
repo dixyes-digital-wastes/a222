@@ -23,6 +23,7 @@ typedef struct _A222_ADAPTER
     WDFDEVICE WdfDevice;
     WDFDMAENABLER DmaEnabler;
     WDFTIMER LinkTimer;
+    WDFWORKITEM ResetWorkItem;
 
     // main configuration register base address
     PVOID volatile ConfRegBase;
@@ -46,7 +47,13 @@ typedef struct _A222_ADAPTER
     BYTE MACId;
     BOOLEAN DcbSupported;
     BOOLEAN SupportSfpQuery;
+    BOOLEAN SupportCopperPhy;
+    BYTE PhyAddress;
     BOOLEAN LinkUp;
+    BOOLEAN PhyLinkUp;
+    BOOLEAN FullDuplex;
+    BOOLEAN TxPauseEnabled;
+    BOOLEAN RxPauseEnabled;
     BOOLEAN MacEnabled;
     ULONG CurrentSpeedMbps;
 
@@ -63,6 +70,7 @@ typedef struct _A222_ADAPTER
     A222_INTERRUPT *Interrupts[A222_MAX_INTERRUPTS];
     ULONG ActiveInterruptCount;
     ULONG InterruptCount;
+    volatile LONG MiscVectorEnabled;
 
     // MTU & RX buffer geometry
     ULONG MtuSize;
@@ -76,6 +84,8 @@ typedef struct _A222_ADAPTER
     volatile BOOLEAN RxCsumIPv4Enabled;
     volatile BOOLEAN RxCsumTcpEnabled;
     volatile BOOLEAN RxCsumUdpEnabled;
+    volatile BOOLEAN TxGsoIPv4Enabled;
+    volatile BOOLEAN TxGsoIPv6Enabled;
 
     // RSS state
     BOOLEAN RssSupported;
@@ -86,10 +96,20 @@ typedef struct _A222_ADAPTER
     USHORT RssIndirTable[A222_RSS_INDIR_TABLE_SIZE];
     USHORT RssIndirScratch[A222_RSS_INDIR_TABLE_SIZE];
 
-    // Multicast MAC table shadow state (PF vport 0)
+    // Multicast MAC table & receive filter shadow state (PF vport 0)
     BYTE McAddrList[A222_MAX_MULTICAST_ADDRESSES][6];
     ULONG McAddrCount;
     BOOLEAN McTableOverflow;
+    BOOLEAN PromiscUc;
+    BOOLEAN PromiscMc;
+    BOOLEAN PromiscBc;
+
+    // Power & reset recovery state
+    volatile LONG PendingResetBits;
+    volatile LONG ResetInProgress;
+    BOOLEAN HardwareInitialized;
+    BOOLEAN InD0;
+    BOOLEAN Suspended;
 
     // configuration
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;

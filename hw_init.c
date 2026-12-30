@@ -7,6 +7,7 @@
 #include "command.h"
 #include "hns3_proto.h"
 #include "hw_init.h"
+#include "interrupt.h"
 
 #define A222_MAX_TC_NUM 8u
 #define A222_TC_NUM_ONE_DESC 4u
@@ -106,6 +107,13 @@ typedef struct _A222GroConfigCmd
     BYTE groEn;
     BYTE rsv[23];
 } A222GroConfigCmd;
+
+typedef struct _A222TsoConfigCmd
+{
+    USHORT tsoMssMin;
+    USHORT tsoMssMax;
+    BYTE rsv[20];
+} A222TsoConfigCmd;
 
 typedef struct _A222VlanFilterCtrlCmd
 {
@@ -362,6 +370,7 @@ C_ASSERT(sizeof(A222RxPrivBuffCmd) == 24);
 C_ASSERT(sizeof(A222RxWlDescCmd) == 24);
 C_ASSERT(sizeof(A222RxComWlCmd) == 24);
 C_ASSERT(sizeof(A222GroConfigCmd) == 24);
+C_ASSERT(sizeof(A222TsoConfigCmd) == 24);
 C_ASSERT(sizeof(A222VlanFilterCtrlCmd) == 24);
 C_ASSERT(sizeof(A222RxVlanTypeCfgCmd) == 24);
 C_ASSERT(sizeof(A222TxVlanTypeCfgCmd) == 24);
@@ -397,12 +406,16 @@ typedef struct _A222_LINK_TIMER_CTX
     BOOLEAN HasReported;
     BOOLEAN LastLinkUp;
     ULONG LastReportedSpeedMbps;
+    BOOLEAN LastReportedFullDuplex;
+    BOOLEAN LastReportedTxPause;
+    BOOLEAN LastReportedRxPause;
     volatile LONG Stopping;
 } A222_LINK_TIMER_CTX;
 
 WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(A222_LINK_TIMER_CTX, A222GetLinkTimerContext);
 
 static EVT_WDF_TIMER EvtLinkMonitorTimer;
+static EVT_WDF_WORKITEM EvtResetRecoveryWorkItem;
 
 // Standard 40-byte Microsoft Toeplitz RSS key
 static const BYTE A222DefaultRssKey[A222_RSS_KEY_SIZE] = {
@@ -438,18 +451,247 @@ static inline VOID A222ReuseCmdDesc(
     }
 }
 
-static NTSTATUS A222ConfigureSpeedDup(
+static NTSTATUS A222ConfigurePortShaper(
     _In_ A222_ADAPTER *adapter,
-    _In_ BYTE fwSpeed
+    _In_ ULONG speedMbps
+);
+
+static NTSTATUS A222ConfigureSpeedDupEx(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE fwSpeed,
+    _In_ BOOLEAN fullDuplex
 ) {
     A222CmdDesc desc;
     A222InitCmdDesc(&desc, A222_OPC_CONFIG_SPEED_DUP, FALSE);
 
     A222ConfigSpeedDupCmd *req = (A222ConfigSpeedDupCmd *)desc.data;
-    req->speedDup = hns3_speed_dup_byte(fwSpeed, HNS3_TRUE);
+    req->speedDup = hns3_speed_dup_byte(fwSpeed, fullDuplex ? HNS3_TRUE : HNS3_FALSE);
     req->macChangeFecEn = 0x01u;
 
     return ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+}
+
+static NTSTATUS A222ConfigureSpeedDup(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE fwSpeed
+) {
+    return A222ConfigureSpeedDupEx(adapter, fwSpeed, TRUE);
+}
+
+static NTSTATUS A222ConfigureMacPause(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BOOLEAN txPause,
+    _In_ BOOLEAN rxPause
+) {
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_CFG_MAC_PAUSE_EN, FALSE);
+    desc.data[0] = (txPause ? 0x01u : 0u) | (rxPause ? 0x02u : 0u);
+    return ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+}
+
+static NTSTATUS A222InitTso(
+    _In_ A222_ADAPTER *adapter
+) {
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_TSO_GENERIC_CONFIG, FALSE);
+    A222TsoConfigCmd *req = (A222TsoConfigCmd *)desc.data;
+    req->tsoMssMin = (USHORT)A222_TSO_MSS_MIN;
+    req->tsoMssMax = (USHORT)A222_TSO_MSS_MAX;
+    return ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+}
+
+static VOID A222InitCopperPhy(
+    _In_ A222_ADAPTER *adapter
+) {
+    adapter->SupportCopperPhy = FALSE;
+    adapter->PhyAddress = adapter->Config.PhyAddress;
+
+    if (adapter->Config.MediaType != A222_MEDIA_TYPE_COPPER ||
+        adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+        return;
+    }
+
+    USHORT id1 = 0u;
+    USHORT id2 = 0u;
+    NTSTATUS status = MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_PHYSID1, &id1);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("Copper PHY probe (addr=%u PHYSID1) failed: 0x%08lx\n", adapter->PhyAddress, status);
+        return;
+    }
+    status = MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_PHYSID2, &id2);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("Copper PHY probe (addr=%u PHYSID2) failed: 0x%08lx\n", adapter->PhyAddress, status);
+        return;
+    }
+
+    if (!hns3_phy_id_valid(id1, id2)) {
+        A222LogInfo("Copper PHY probe (addr=%u): no valid PHY detected (id=0x%04x:0x%04x)\n",
+            adapter->PhyAddress, id1, id2);
+        return;
+    }
+
+    adapter->SupportCopperPhy = TRUE;
+
+    USHORT bmcr = 0u;
+    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, &bmcr))) {
+        USHORT newBmcr = (USHORT)(bmcr & ~(HNS3_BMCR_LOOPBACK | HNS3_BMCR_PDOWN));
+        if ((newBmcr & HNS3_BMCR_ANENABLE) == 0u) {
+            // Enable auto-negotiation only if disabled; preserve an already-up BIOS link.
+            newBmcr = (USHORT)(newBmcr | HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART);
+        }
+        if (newBmcr != bmcr) {
+            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, newBmcr);
+        }
+    }
+
+    A222LogInfo(
+        "Copper MDIO PHY initialized: addr=%u PHYID=0x%04x:0x%04x\n",
+        adapter->PhyAddress,
+        id1,
+        id2
+    );
+}
+
+static VOID A222StopCopperPhy(
+    _In_ A222_ADAPTER *adapter
+) {
+    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+        return;
+    }
+
+    USHORT bmcr = 0u;
+    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, &bmcr))) {
+        if ((bmcr & HNS3_BMCR_PDOWN) == 0u) {
+            (VOID)MDIOWriteSync(
+                adapter,
+                adapter->PhyAddress,
+                HNS3_PHY_REG_BMCR,
+                (USHORT)(bmcr | HNS3_BMCR_PDOWN)
+            );
+        }
+    }
+}
+
+static NTSTATUS A222PollCopperPhy(
+    _In_ A222_ADAPTER *adapter,
+    _Out_ BOOLEAN *phyLinkUp
+) {
+    *phyLinkUp = FALSE;
+
+    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+        *phyLinkUp = TRUE;
+        return STATUS_SUCCESS;
+    }
+
+    BYTE phy = adapter->PhyAddress;
+    USHORT bmsr1 = 0u;
+    USHORT bmsr2 = 0u;
+    USHORT bmcr = 0u;
+    USHORT anar = 0u;
+    USHORT anlpar = 0u;
+    USHORT gbcr = 0u;
+    USHORT gbsr = 0u;
+
+    // Double-read BMSR because LSTATUS (bit 2) is latched-low in Clause-22 PHYs.
+    NTSTATUS status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMSR, &bmsr1);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMSR, &bmsr2);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if ((bmsr2 & HNS3_BMSR_LSTATUS) == 0u) {
+        adapter->PhyLinkUp = FALSE;
+        *phyLinkUp = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMCR, &bmcr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_ANAR, &anar);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_ANLPAR, &anlpar);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_GBCR, &gbcr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_GBSR, &gbsr);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    hns3_phy_link_t phyLink;
+    hns3_phy_resolve_link(bmcr, bmsr2, anar, anlpar, gbcr, gbsr, &phyLink);
+    *phyLinkUp = phyLink.link_up ? TRUE : FALSE;
+
+    if (!phyLink.link_up) {
+        adapter->PhyLinkUp = FALSE;
+        return STATUS_SUCCESS;
+    }
+
+    if (phyLink.speed_mbps > 0u) {
+        BOOLEAN fullDuplex = phyLink.full_duplex ? TRUE : FALSE;
+        BOOLEAN txPause = phyLink.tx_pause ? TRUE : FALSE;
+        BOOLEAN rxPause = phyLink.rx_pause ? TRUE : FALSE;
+
+        // HNS3 MAC forces full duplex for >= 1000 Mbps.
+        BOOLEAN macFullDuplex = (phyLink.speed_mbps >= 1000u) ? TRUE : fullDuplex;
+
+        if (!adapter->PhyLinkUp ||
+            phyLink.speed_mbps != adapter->CurrentSpeedMbps ||
+            macFullDuplex != adapter->FullDuplex ||
+            txPause != adapter->TxPauseEnabled ||
+            rxPause != adapter->RxPauseEnabled) {
+            BYTE fwSpeed = hns3_mbps_to_fw_speed(phyLink.speed_mbps);
+            if (fwSpeed != 0xFFu) {
+                NTSTATUS spdStatus = A222ConfigureSpeedDupEx(adapter, fwSpeed, macFullDuplex);
+                if (!NT_SUCCESS(spdStatus)) {
+                    A222LogError(
+                        "Copper PHY: CONFIG_SPEED_DUP (%lu Mbps, dup=%u) failed: 0x%08lx\n",
+                        phyLink.speed_mbps, macFullDuplex ? 1u : 0u, spdStatus
+                    );
+                }
+            }
+
+            NTSTATUS pauseStatus = A222ConfigureMacPause(adapter, txPause, rxPause);
+            if (!NT_SUCCESS(pauseStatus)) {
+                A222LogError("Copper PHY: CONFIG_MAC_PAUSE failed: 0x%08lx\n", pauseStatus);
+            }
+
+            NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, phyLink.speed_mbps);
+            if (!NT_SUCCESS(shaperStatus)) {
+                A222LogError("Copper PHY: port shaper (%lu Mbps) failed: 0x%08lx\n",
+                    phyLink.speed_mbps, shaperStatus);
+            }
+
+            adapter->PhyLinkUp = TRUE;
+            adapter->CurrentSpeedMbps = phyLink.speed_mbps;
+            adapter->FullDuplex = macFullDuplex;
+            adapter->TxPauseEnabled = txPause;
+            adapter->RxPauseEnabled = rxPause;
+
+            A222LogInfo(
+                "Copper PHY negotiated: %lu Mbps %s-duplex pause=(tx=%u rx=%u) (bmsr=0x%04x gbsr=0x%04x)\n",
+                phyLink.speed_mbps,
+                macFullDuplex ? "Full" : "Half",
+                txPause ? 1u : 0u,
+                rxPause ? 1u : 0u,
+                bmsr2,
+                gbsr
+            );
+        }
+    }
+
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS A222ConfigurePortShaper(
@@ -1495,12 +1737,18 @@ NTSTATUS A222InitHardwarePf(
         initialSpeed = 1000u;
     }
     adapter->CurrentSpeedMbps = initialSpeed;
+    adapter->FullDuplex = TRUE;
+    adapter->TxPauseEnabled = TRUE;
+    adapter->RxPauseEnabled = TRUE;
     adapter->SupportSfpQuery = (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER) ? TRUE : FALSE;
     adapter->LinkUp = FALSE;
     adapter->MacEnabled = FALSE;
     RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
     adapter->McAddrCount = 0u;
     adapter->McTableOverflow = FALSE;
+    adapter->PromiscUc = FALSE;
+    adapter->PromiscMc = TRUE;
+    adapter->PromiscBc = TRUE;
 
     A222LogInfo(
         "PF init start: TQPNum=%u Dcb=%u Media=%u InitSpeed=%lu Mbps\n",
@@ -1560,6 +1808,13 @@ NTSTATUS A222InitHardwarePf(
     }
     A222LogInfo("PF init: MAC & packet buffers configured\n");
 
+    // Step 3b: Configure HW TSO MSS bounds (0x0C01: min=256, max=9668)
+    status = A222InitTso(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("Step 3b (TSO config 0x0C01) failed: 0x%08lx\n", status);
+        goto out;
+    }
+
     // Step 4: Disable HW GRO (0x0C10, allow NOT_SUPPORTED)
     {
         A222CmdDesc desc;
@@ -1609,16 +1864,19 @@ NTSTATUS A222InitHardwarePf(
         goto out;
     }
 
-    // Step 10: Query initial port info on FIBER (non-fatal if unavailable)
+    // Step 10: Query initial port info on FIBER, or probe Clause-22 MDIO PHY on COPPER
     if (adapter->SupportSfpQuery) {
         NTSTATUS sfpStatus = A222QueryAndUpdateSfpSpeed(adapter);
         if (!NT_SUCCESS(sfpStatus)) {
             A222LogError("Step 10 (initial SFP query) failed: 0x%08lx (continuing)\n", sfpStatus);
         }
+    } else if (adapter->Config.MediaType == A222_MEDIA_TYPE_COPPER) {
+        adapter->PhyLinkUp = FALSE;
+        A222InitCopperPhy(adapter);
     }
 
     A222LogInfo(
-        "PF init complete: MAC=%02x:%02x:%02x:%02x:%02x:%02x Speed=%lu Mbps SfpQuery=%u\n",
+        "PF init complete: MAC=%02x:%02x:%02x:%02x:%02x:%02x Speed=%lu Mbps SfpQuery=%u CopperPhy=%u\n",
         adapter->CurrentAddress.Address[0],
         adapter->CurrentAddress.Address[1],
         adapter->CurrentAddress.Address[2],
@@ -1626,7 +1884,8 @@ NTSTATUS A222InitHardwarePf(
         adapter->CurrentAddress.Address[4],
         adapter->CurrentAddress.Address[5],
         adapter->CurrentSpeedMbps,
-        adapter->SupportSfpQuery
+        adapter->SupportSfpQuery,
+        adapter->SupportCopperPhy
     );
 
 out:
@@ -1662,6 +1921,16 @@ NTSTATUS A222SetMacMode(
     return status;
 }
 
+static inline BOOLEAN A222IsCsqReady(
+    _In_ const A222_ADAPTER *adapter
+) {
+    return (adapter != NULL &&
+            adapter->ConfRegBase != NULL &&
+            adapter->CSQ.queue != NULL &&
+            InterlockedCompareExchange((volatile LONG *)&adapter->CSQ.disabled, 0, 0) == 0)
+            ? TRUE : FALSE;
+}
+
 _Use_decl_annotations_
 NTSTATUS A222SetPromiscMode(
     A222_ADAPTER *adapter,
@@ -1675,6 +1944,14 @@ NTSTATUS A222SetPromiscMode(
         TraceLoggingBoolean(mcEn, "McEn"),
         TraceLoggingBoolean(bcEn, "BcEn")
     );
+
+    if (!A222IsCsqReady(adapter)) {
+        adapter->PromiscUc = ucEn;
+        adapter->PromiscMc = mcEn;
+        adapter->PromiscBc = bcEn;
+        TraceExitResult(STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
 
     A222CmdDesc desc;
     A222InitCmdDesc(&desc, A222_OPC_CFG_PROMISC_MODE, FALSE);
@@ -1695,6 +1972,10 @@ NTSTATUS A222SetPromiscMode(
             "A222SetPromiscMode(uc=%u mc=%u bc=%u) failed: 0x%08lx\n",
             ucEn, mcEn, bcEn, status
         );
+    } else {
+        adapter->PromiscUc = ucEn;
+        adapter->PromiscMc = mcEn;
+        adapter->PromiscBc = bcEn;
     }
 
     TraceExitResult(status);
@@ -1749,6 +2030,22 @@ NTSTATUS A222SyncMulticastList(
     BYTE nextList[A222_MAX_MULTICAST_ADDRESSES][6];
     ULONG nextCount = 0u;
     RtlZeroMemory(nextList, sizeof(nextList));
+
+    if (!A222IsCsqReady(adapter)) {
+        RtlZeroMemory(adapter->McAddrList, sizeof(adapter->McAddrList));
+        if (listOverflow) {
+            adapter->McAddrCount = 0u;
+            adapter->McTableOverflow = TRUE;
+            *mcOverflow = TRUE;
+        } else {
+            if (desiredCount > 0u) {
+                RtlCopyMemory(adapter->McAddrList, desiredList, (SIZE_T)desiredCount * 6u);
+            }
+            adapter->McAddrCount = desiredCount;
+            adapter->McTableOverflow = FALSE;
+        }
+        goto out;
+    }
 
     if (listOverflow) {
         // Requested list exceeds cap: remove old entries and signal MC promisc fallback.
@@ -1940,6 +2237,13 @@ NTSTATUS A222SetRssHashKey(
         goto out;
     }
 
+    if (!A222IsCsqReady(adapter)) {
+        if (key != adapter->RssKey) {
+            RtlCopyMemory(adapter->RssKey, key, A222_RSS_KEY_SIZE);
+        }
+        goto out;
+    }
+
     // 0x0D01 x 3: Toeplitz (hfunc=0) + 40-byte key (16, 16, 8 bytes + zero tail)
     for (BYTE k = 0u; k < 3u; k++) {
         A222CmdDesc desc;
@@ -1987,6 +2291,14 @@ NTSTATUS A222SetRssIndirTable(
         tableSize > A222_RSS_INDIR_TABLE_SIZE ||
         (A222_RSS_INDIR_TABLE_SIZE % tableSize) != 0u) {
         status = STATUS_INVALID_PARAMETER;
+        goto out;
+    }
+
+    if (!A222IsCsqReady(adapter)) {
+        for (SIZE_T idx = 0u; idx < A222_RSS_INDIR_TABLE_SIZE; idx++) {
+            adapter->RssIndirTable[idx] = indirTable[idx % tableSize];
+        }
+        adapter->RssIndirInitialized = FALSE;
         goto out;
     }
 
@@ -2059,6 +2371,21 @@ NTSTATUS A222SetRssConfig(
     );
 
     NTSTATUS status = STATUS_SUCCESS;
+
+    if (!A222IsCsqReady(adapter)) {
+        if (!enable || activeQueues <= 1u) {
+            RtlZeroMemory(adapter->RssIndirTable, sizeof(adapter->RssIndirTable));
+            adapter->RssIndirInitialized = FALSE;
+            WriteBooleanNoFence(&adapter->RssEnabled, FALSE);
+            KeMemoryBarrier();
+            WriteULongNoFence(&adapter->RssProtocolType, 0u);
+        } else {
+            WriteULongNoFence(&adapter->RssProtocolType, protocolType);
+            KeMemoryBarrier();
+            WriteBooleanNoFence(&adapter->RssEnabled, TRUE);
+        }
+        goto out;
+    }
 
     if (!enable || activeQueues <= 1u) {
         // 0x0D08: TC0 valid, offset=0, size=1 (0x8000)
@@ -2161,16 +2488,25 @@ NTSTATUS A222QueryLinkStatus(
     }
 
     const BYTE *payload = (const BYTE *)desc.data;
-    BOOLEAN isUp = ((payload[0] & 0x01u) != 0u) ? TRUE : FALSE;
-    *linkUp = isUp;
+    BOOLEAN macLinkUp = ((payload[0] & 0x01u) != 0u) ? TRUE : FALSE;
+    BOOLEAN isUp = macLinkUp;
 
-    if (isUp && adapter->SupportSfpQuery) {
+    if (adapter->SupportCopperPhy) {
+        BOOLEAN phyLinkUp = FALSE;
+        NTSTATUS phyStatus = A222PollCopperPhy(adapter, &phyLinkUp);
+        if (!NT_SUCCESS(phyStatus)) {
+            A222LogError("Periodic copper PHY MDIO poll failed: 0x%08lx\n", phyStatus);
+            return phyStatus;
+        }
+        isUp = (macLinkUp && phyLinkUp) ? TRUE : FALSE;
+    } else if (isUp && adapter->SupportSfpQuery) {
         NTSTATUS sfpStatus = A222QueryAndUpdateSfpSpeed(adapter);
         if (!NT_SUCCESS(sfpStatus)) {
             A222LogError("Periodic SFP speed query failed: 0x%08lx\n", sfpStatus);
         }
     }
 
+    *linkUp = isUp;
     *speedMbps = adapter->CurrentSpeedMbps;
     return STATUS_SUCCESS;
 }
@@ -2210,22 +2546,46 @@ static VOID EvtLinkMonitorTimer(
     if (!timerCtx->HasReported ||
         linkUp != adapter->LinkUp ||
         linkUp != timerCtx->LastLinkUp ||
-        (linkUp && speedMbps != timerCtx->LastReportedSpeedMbps)) {
+        (linkUp && (speedMbps != timerCtx->LastReportedSpeedMbps ||
+                    adapter->FullDuplex != timerCtx->LastReportedFullDuplex ||
+                    adapter->TxPauseEnabled != timerCtx->LastReportedTxPause ||
+                    adapter->RxPauseEnabled != timerCtx->LastReportedRxPause))) {
         adapter->LinkUp = linkUp;
         timerCtx->HasReported = TRUE;
         timerCtx->LastLinkUp = linkUp;
         timerCtx->LastReportedSpeedMbps = speedMbps;
+        timerCtx->LastReportedFullDuplex = adapter->FullDuplex;
+        timerCtx->LastReportedTxPause = adapter->TxPauseEnabled;
+        timerCtx->LastReportedRxPause = adapter->RxPauseEnabled;
 
         NET_ADAPTER_LINK_STATE linkState;
         if (linkUp) {
             ULONG64 speedBps = (ULONG64)speedMbps * 1000000ULL;
+            NET_IF_MEDIA_DUPLEX_STATE duplex = adapter->FullDuplex
+                ? MediaDuplexStateFull
+                : MediaDuplexStateHalf;
+            NET_ADAPTER_PAUSE_FUNCTION_TYPE pauseType = NetAdapterPauseFunctionTypeUnsupported;
+            if (adapter->TxPauseEnabled && adapter->RxPauseEnabled) {
+                pauseType = NetAdapterPauseFunctionTypeSendAndReceive;
+            } else if (adapter->TxPauseEnabled) {
+                pauseType = NetAdapterPauseFunctionTypeSendOnly;
+            } else if (adapter->RxPauseEnabled) {
+                pauseType = NetAdapterPauseFunctionTypeReceiveOnly;
+            }
+            NET_ADAPTER_AUTO_NEGOTIATION_FLAGS autoNeg = adapter->SupportCopperPhy
+                ? (NetAdapterAutoNegotiationFlagXmitLinkSpeedAutoNegotiated |
+                   NetAdapterAutoNegotiationFlagRcvLinkSpeedautoNegotiated |
+                   NetAdapterAutoNegotiationFlagDuplexAutoNegotiated |
+                   NetAdapterAutoNegotiationFlagPauseFunctionsAutoNegotiated)
+                : NetAdapterAutoNegotiationFlagNone;
+
             NET_ADAPTER_LINK_STATE_INIT(
                 &linkState,
                 speedBps,
                 MediaConnectStateConnected,
-                MediaDuplexStateFull,
-                NetAdapterPauseFunctionTypeSendAndReceive,
-                NetAdapterAutoNegotiationFlagNone
+                duplex,
+                pauseType,
+                autoNeg
             );
         } else {
             NET_ADAPTER_LINK_STATE_INIT(
@@ -2241,7 +2601,7 @@ static VOID EvtLinkMonitorTimer(
         NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
 
         A222LogInfo(
-            "Link state [MAC%u %02x:%02x:%02x:%02x:%02x:%02x]: %s (%lu Mbps)\n",
+            "Link state [MAC%u %02x:%02x:%02x:%02x:%02x:%02x]: %s (%lu Mbps %s)\n",
             adapter->MACId,
             adapter->CurrentAddress.Address[0],
             adapter->CurrentAddress.Address[1],
@@ -2250,7 +2610,8 @@ static VOID EvtLinkMonitorTimer(
             adapter->CurrentAddress.Address[4],
             adapter->CurrentAddress.Address[5],
             linkUp ? "UP" : "DOWN",
-            linkUp ? speedMbps : 0u
+            linkUp ? speedMbps : 0u,
+            linkUp ? (adapter->FullDuplex ? "Full" : "Half") : "-"
         );
         TraceInfo(
             TraceLoggingPointer(adapter, "Adapter"),
@@ -2330,14 +2691,412 @@ VOID A222StopLinkMonitor(
         TraceLoggingPointer(adapter, "Adapter")
     );
 
-    if (adapter->LinkTimer != NULL) {
-        A222_LINK_TIMER_CTX *timerCtx = A222GetLinkTimerContext(adapter->LinkTimer);
+    WDFTIMER timer = (WDFTIMER)InterlockedExchangePointer(
+        (PVOID volatile *)&adapter->LinkTimer,
+        NULL
+    );
+    if (timer != NULL) {
+        A222_LINK_TIMER_CTX *timerCtx = A222GetLinkTimerContext(timer);
         InterlockedExchange(&timerCtx->Stopping, 1);
-        WdfTimerStop(adapter->LinkTimer, TRUE);
-        WdfObjectDelete(adapter->LinkTimer);
-        adapter->LinkTimer = NULL;
+        WdfTimerStop(timer, TRUE);
+        WdfObjectDelete(timer);
         A222LogInfo("Link monitor stopped\n");
     }
 
     TraceExitResult(STATUS_SUCCESS);
+}
+
+/* ============================================================================
+ * Power Management (D3/Sx Suspend-Resume) & Hardware Reset Recovery
+ * ============================================================================ */
+
+_Use_decl_annotations_
+BOOLEAN A222WaitHwResetDone(
+    A222_ADAPTER *adapter,
+    ULONG timeoutMs
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return FALSE;
+    }
+
+    LARGE_INTEGER delayInterval;
+    delayInterval.QuadPart = -100000LL; // 10ms relative
+    ULONG elapsedMs = 0u;
+
+    while (elapsedMs <= timeoutMs) {
+        ULONG globalSts = A222ReadReg(adapter, A222_GLOBAL_RESET_REG);
+        ULONG funcSts = A222ReadReg(adapter, A222_FUN_RST_ING_REG);
+        if ((globalSts & (A222_GLOBAL_RESET_BIT | A222_CORE_RESET_BIT | A222_IMP_RESET_BIT)) == 0u &&
+            (funcSts & A222_FUN_RST_ING_BIT) == 0u) {
+            return TRUE;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &delayInterval);
+        elapsedMs += 10u;
+    }
+
+    A222LogError(
+        "HW reset completion timeout after %lu ms (global=0x%08lx func=0x%08lx)\n",
+        timeoutMs,
+        A222ReadReg(adapter, A222_GLOBAL_RESET_REG),
+        A222ReadReg(adapter, A222_FUN_RST_ING_REG)
+    );
+    return FALSE;
+}
+
+static VOID A222SetSwResetReady(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BOOLEAN ready
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return;
+    }
+
+    ULONG val = A222ReadReg(adapter, A222_CSQ_DEPTH_REG);
+    if (ready) {
+        val |= A222_COMM_NIC_SW_RST_RDY;
+    } else {
+        val &= ~A222_COMM_NIC_SW_RST_RDY;
+    }
+    A222WriteReg(adapter, A222_CSQ_DEPTH_REG, val);
+    (VOID)A222ReadReg(adapter, A222_CSQ_DEPTH_REG);
+}
+
+_Use_decl_annotations_
+static VOID EvtResetRecoveryWorkItem(
+    WDFWORKITEM workItem
+) {
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    if (device == NULL) {
+        return;
+    }
+
+    A222_DEVICE *devCtx = A222GetDeviceContext(device);
+    if (devCtx == NULL || devCtx->Adapter == NULL) {
+        return;
+    }
+
+    A222_ADAPTER *adapter = devCtx->Adapter;
+    ULONG resetBits = (ULONG)InterlockedExchange(&adapter->PendingResetBits, 0);
+    if (resetBits == 0u || adapter->ConfRegBase == NULL) {
+        InterlockedExchange(&adapter->ResetInProgress, 0);
+        return;
+    }
+
+    ULONG resetType = hns3_misc_reset_classify(resetBits);
+    A222LogError(
+        "Async HW reset detected (intSts=0x%08lx type=%lu); executing handshake and device restart\n",
+        resetBits,
+        resetType
+    );
+
+    // Block CSQ immediately (also set in ISR), quiesce all interrupts & TX/RX DMA
+    // rings before advertising SW_RST_RDY to IMP firmware, and report link down.
+    SetCommandQueueDisabled(adapter, TRUE);
+    A222DisableAllVectors(adapter);
+
+    if (adapter->TQPs != NULL && adapter->ConfRegBase != NULL) {
+        for (USHORT q = 0u; q < adapter->TQPNum && q < A222_TQP_MAX_SIZE_DEV_V2; q++) {
+            A222TQP *tqp = &adapter->TQPs[q];
+            ULONG tqpOff = A222_TQP_REG_OFFSET + (ULONG)q * A222_TQP_REG_SIZE;
+            KIRQL oldIrql;
+
+            KeAcquireSpinLock(&tqp->Lock, &oldIrql);
+            ULONG en = A222ReadReg(adapter, tqpOff + A222_RING_EN_REG);
+            if ((en & 1u) != 0u) {
+                A222WriteReg(adapter, tqpOff + A222_RING_EN_REG, en & ~1u);
+                (VOID)A222ReadReg(adapter, tqpOff + A222_RING_EN_REG);
+            }
+            tqp->RingEnabled = FALSE;
+            tqp->DeferredTxDoorbell = 0u;
+            KeReleaseSpinLock(&tqp->Lock, oldIrql);
+        }
+    }
+    KeFlushQueuedDpcs();
+
+    A222StopLinkMonitor(adapter);
+    if (adapter->NetAdapter != NULL) {
+        NET_ADAPTER_LINK_STATE linkState;
+        NET_ADAPTER_LINK_STATE_INIT(
+            &linkState,
+            NDIS_LINK_SPEED_UNKNOWN,
+            MediaConnectStateDisconnected,
+            MediaDuplexStateUnknown,
+            NetAdapterPauseFunctionTypeUnknown,
+            NetAdapterAutoNegotiationFlagNone
+        );
+        NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
+    }
+    adapter->LinkUp = FALSE;
+    adapter->PhyLinkUp = FALSE;
+
+    // IMP reset requires 5ms delay before clearing 0x20700 and signalling 0x20600.
+    if (resetType == HNS3_RESET_IMP) {
+        LARGE_INTEGER impDelay;
+        impDelay.QuadPart = -50000LL; // 5ms
+        KeDelayExecutionThread(KernelMode, FALSE, &impDelay);
+
+        ULONG otherVal = A222ReadReg(adapter, A222_PF_OTHER_INT_REG);
+        otherVal &= ~(A222_PF_OTHER_IMP_CMDQ_ERR_BIT | A222_PF_OTHER_IMP_RD_POISON_BIT);
+        otherVal |= A222_PF_OTHER_IMP_RESET_INT_BIT;
+        A222WriteReg(adapter, A222_PF_OTHER_INT_REG, otherVal);
+    }
+
+    // Clear reset interrupt status bits in 0x20700.
+    A222WriteReg(adapter, A222_MISC_RESET_STS_REG, resetBits & A222_VECTOR0_ALL_RESET_BITS);
+
+    // Sync delay (100ms) before advertising SW_RST_RDY to IMP firmware.
+    LARGE_INTEGER syncDelay;
+    syncDelay.QuadPart = -1000000LL; // 100ms
+    KeDelayExecutionThread(KernelMode, FALSE, &syncDelay);
+    A222SetSwResetReady(adapter, TRUE);
+
+    // Wait for hardware reset to finish, re-init CSQ, notify IMP (0x0026), and clear SW_RST_RDY.
+    if (A222WaitHwResetDone(adapter, 10000u)) {
+        if (NT_SUCCESS(ReinitCommandQueue(adapter))) {
+            if (resetType == HNS3_RESET_IMP || resetType == HNS3_RESET_GLOBAL) {
+                (VOID)SendPfResetDoneSync(adapter);
+            }
+        }
+    }
+    A222SetSwResetReady(adapter, FALSE);
+
+    // Keep CSQ disabled during KMDF teardown so EvtTx/RxQueueStop and EvtDeviceD0Exit
+    // do not issue stale teardown commands to the freshly reset chip.
+    SetCommandQueueDisabled(adapter, TRUE);
+    InterlockedExchange(&adapter->ResetInProgress, 0);
+
+    // Ask KMDF/NetAdapterCx to cleanly stop all queues, release hardware, and restart the device.
+    WdfDeviceSetFailed(adapter->WdfDevice, WdfDeviceFailedAttemptRestart);
+}
+
+_Use_decl_annotations_
+NTSTATUS A222CreateResetWorkItem(
+    A222_ADAPTER *adapter
+) {
+    if (adapter->ResetWorkItem != NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    WDF_WORKITEM_CONFIG config;
+    WDF_WORKITEM_CONFIG_INIT(&config, EvtResetRecoveryWorkItem);
+    config.AutomaticSerialization = FALSE;
+
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = adapter->WdfDevice;
+
+    NTSTATUS status = WdfWorkItemCreate(&config, &attrs, &adapter->ResetWorkItem);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("WdfWorkItemCreate for reset recovery failed: 0x%08lx\n", status);
+    }
+    return status;
+}
+
+_Use_decl_annotations_
+VOID A222DeleteResetWorkItem(
+    A222_ADAPTER *adapter
+) {
+    if (adapter->ResetWorkItem != NULL) {
+        WdfWorkItemFlush(adapter->ResetWorkItem);
+        WdfObjectDelete(adapter->ResetWorkItem);
+        adapter->ResetWorkItem = NULL;
+    }
+}
+
+_Use_decl_annotations_
+VOID A222ScheduleResetRecovery(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL || adapter->ResetWorkItem == NULL) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&adapter->ResetInProgress, 1, 0) == 0) {
+        WdfWorkItemEnqueue(adapter->ResetWorkItem);
+    }
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SuspendHardware(
+    A222_ADAPTER *adapter,
+    BOOLEAN isFinalPowerDown
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingBoolean(isFinalPowerDown, "IsFinalPowerDown")
+    );
+
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    A222LogInfo(
+        "Suspending HNS3 hardware (D0 -> %s)\n",
+        isFinalPowerDown ? "D3Final" : "D3"
+    );
+
+    // Mask all vectors first so no new Misc DPC can re-enable vector 0 or enqueue ResetWorkItem.
+    A222DisableAllVectors(adapter);
+    KeFlushQueuedDpcs();
+    if (adapter->ResetWorkItem != NULL) {
+        WdfWorkItemFlush(adapter->ResetWorkItem);
+    }
+    A222StopLinkMonitor(adapter);
+
+    if (adapter->CSQ.queue != NULL &&
+        InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
+        if (adapter->SupportCopperPhy) {
+            A222StopCopperPhy(adapter);
+        }
+        if (adapter->MacEnabled) {
+            (VOID)A222SetMacMode(adapter, FALSE);
+        }
+        if (!isFinalPowerDown) {
+            NTSTATUS rstStatus = TriggerPfFuncResetSync(adapter);
+            if (!NT_SUCCESS(rstStatus)) {
+                A222LogError("A222SuspendHardware: TriggerPfFuncResetSync failed: 0x%08lx\n", rstStatus);
+            }
+        }
+    }
+
+    SetCommandQueueDisabled(adapter, TRUE);
+
+    if (!isFinalPowerDown) {
+        LARGE_INTEGER syncDelay;
+        syncDelay.QuadPart = -1000000LL; // 100ms
+        KeDelayExecutionThread(KernelMode, FALSE, &syncDelay);
+        A222SetSwResetReady(adapter, TRUE);
+        adapter->Suspended = TRUE;
+    } else {
+        adapter->Suspended = FALSE;
+    }
+
+    adapter->LinkUp = FALSE;
+    adapter->PhyLinkUp = FALSE;
+    adapter->MacEnabled = FALSE;
+    adapter->InD0 = FALSE;
+
+    TraceExitResult(STATUS_SUCCESS);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222ResumeHardware(
+    A222_ADAPTER *adapter
+) {
+    TraceEntry(TraceLoggingPointer(adapter, "Adapter"));
+
+    NTSTATUS status = STATUS_SUCCESS;
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    A222LogInfo("Resuming HNS3 hardware (D3 -> D0)\n");
+
+    // Snapshot shadow state that A222InitHardwarePf resets so we can replay it cleanly.
+    // Reuse adapter->RssIndirScratch to avoid large kernel stack frames.
+    ULONG savedMcCount = adapter->McAddrCount;
+    if (savedMcCount > A222_MAX_MULTICAST_ADDRESSES) {
+        savedMcCount = A222_MAX_MULTICAST_ADDRESSES;
+    }
+
+    BOOLEAN savedPromiscUc = adapter->PromiscUc;
+    BOOLEAN savedPromiscMc = adapter->PromiscMc;
+    BOOLEAN savedPromiscBc = adapter->PromiscBc;
+
+    BOOLEAN savedRssEnabled = ReadBooleanNoFence(&adapter->RssEnabled);
+    ULONG savedRssProto = ReadULongNoFence(&adapter->RssProtocolType);
+    BYTE savedRssKey[A222_RSS_KEY_SIZE];
+    RtlCopyMemory(savedRssKey, adapter->RssKey, sizeof(savedRssKey));
+    RtlCopyMemory(adapter->RssIndirScratch, adapter->RssIndirTable, sizeof(adapter->RssIndirScratch));
+
+    // Wait for any D3/FLR/PF reset to settle before touching CSQ.
+    (VOID)A222WaitHwResetDone(adapter, 5000u);
+
+    status = ReinitCommandQueue(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222ResumeHardware: ReinitCommandQueue failed: 0x%08lx\n", status);
+        goto out;
+    }
+
+    // Wait for IMP PF_STATE_DONE.
+    A222FunctionStatus funcStatus = { 0 };
+    BOOLEAN pfReady = FALSE;
+    LARGE_INTEGER pollDelay;
+    pollDelay.QuadPart = -20000LL; // 2ms
+    for (ULONG attempt = 0u; attempt < 10u; attempt++) {
+        status = QueryFunctionStatus(adapter, &funcStatus);
+        if (NT_SUCCESS(status) && (funcStatus.PFState & A222_PF_STATE_DONE) != 0u) {
+            pfReady = TRUE;
+            break;
+        }
+        KeDelayExecutionThread(KernelMode, FALSE, &pollDelay);
+    }
+    if (!pfReady) {
+        A222LogError("A222ResumeHardware: PF state not ready after resume (status=0x%08lx state=0x%02x)\n",
+            status, funcStatus.PFState);
+        status = STATUS_INVALID_DEVICE_STATE;
+        goto out;
+    }
+
+    // Full PF HW rebuild (uses adapter->MtuSize, programs TSO 0x0C01, MAC, buffers, VLAN, TM, PHY).
+    status = A222InitHardwarePf(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222ResumeHardware: A222InitHardwarePf failed: 0x%08lx\n", status);
+        goto out;
+    }
+
+    // Replay shadow multicast MAC list directly into freshly rebuilt HW table.
+    BOOLEAN mcOverflow = adapter->McTableOverflow;
+    ULONG replayedMcCount = 0u;
+    for (ULONG i = 0u; i < savedMcCount; i++) {
+        BOOLEAN tableFull = FALSE;
+        NTSTATUS mcStatus = A222AddMcMacAddr(adapter, adapter->McAddrList[i], &tableFull);
+        if (!NT_SUCCESS(mcStatus) || tableFull) {
+            A222LogError("A222ResumeHardware: replay MC[%lu] failed (status=0x%08lx full=%u)\n",
+                i, mcStatus, tableFull ? 1u : 0u);
+            mcOverflow = TRUE;
+            break;
+        }
+        replayedMcCount++;
+    }
+    adapter->McAddrCount = replayedMcCount;
+    adapter->McTableOverflow = mcOverflow;
+
+    // Replay shadow receive filter / promiscuous state.
+    (VOID)A222SetPromiscMode(
+        adapter,
+        savedPromiscUc,
+        (savedPromiscMc || mcOverflow) ? TRUE : FALSE,
+        savedPromiscBc
+    );
+
+    // Replay shadow RSS key, indirection table, and config.
+    if (adapter->RssSupported && adapter->ActiveQueueCount > 1u) {
+        (VOID)A222SetRssHashKey(adapter, savedRssKey, sizeof(savedRssKey));
+        adapter->RssIndirInitialized = FALSE; // Force full 32-chunk replay into HW.
+        (VOID)A222SetRssIndirTable(adapter, adapter->RssIndirScratch, A222_RSS_INDIR_TABLE_SIZE);
+        if (savedRssEnabled) {
+            (VOID)A222SetRssConfig(adapter, TRUE, savedRssProto, adapter->ActiveQueueCount);
+        }
+    }
+
+    A222SetSwResetReady(adapter, FALSE);
+    A222EnableMiscVector(adapter, TRUE);
+
+    adapter->Suspended = FALSE;
+    adapter->InD0 = TRUE;
+
+    status = A222StartLinkMonitor(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222ResumeHardware: A222StartLinkMonitor failed: 0x%08lx\n", status);
+        goto out;
+    }
+
+    A222LogInfo("HNS3 hardware resume complete (MTU=%lu MC=%lu RSS=%u)\n",
+        adapter->MtuSize, savedMcCount, savedRssEnabled ? 1u : 0u);
+
+out:
+    TraceExitResult(status);
+    return status;
 }

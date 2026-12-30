@@ -137,8 +137,8 @@ static NTSTATUS EvtDriverDeviceAdd(
     // 我也不知道该多少
     WdfDeviceSetAlignmentRequirement(wdfDevice, FILE_256_BYTE_ALIGNMENT);
 
-    // S0 idle / D3hot power management is deferred until full D0Entry/D0Exit
-    // hardware save-restore is implemented, so BAR2 MMIO and LinkTimer always run in D0.
+    // Sx D3/D0 suspend-resume is handled by EvtDeviceD0Exit/EvtDeviceD0Entry;
+    // S0 idle power-down is left disabled so link monitoring runs continuously in S0.
 
     // if_re里注释掉了，不知道为啥
     // WDF_DEVICE_POWER_POLICY_WAKE_SETTINGS wakeSettings;

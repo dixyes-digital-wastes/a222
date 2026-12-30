@@ -12,12 +12,19 @@ NTSTATUS EvtDeviceD0Entry(
     _In_ WDFDEVICE Device,
     _In_ WDF_POWER_DEVICE_STATE previousState
 ) {
-    UNREFERENCED_PARAMETER(Device);
+    A222_ADAPTER *adapter = A222GetDeviceContext(Device)->Adapter;
 
     TraceDebug(
         TraceLoggingPointer(Device, "Device"),
         TraceLoggingInt32(previousState, "PreviousState")
     );
+
+    if (adapter != NULL && adapter->HardwareInitialized) {
+        if (adapter->Suspended) {
+            return A222ResumeHardware(adapter);
+        }
+        adapter->InD0 = TRUE;
+    }
 
     return STATUS_SUCCESS;
 }
@@ -34,9 +41,13 @@ NTSTATUS EvtDeviceD0Exit(
         TraceLoggingInt32(TargetState, "TargetState")
     );
 
-    if (adapter != NULL) {
-        A222StopLinkMonitor(adapter);
+    if (adapter != NULL && adapter->HardwareInitialized && !adapter->Suspended) {
+        BOOLEAN isFinal = (TargetState == WdfPowerDeviceD3Final) ? TRUE : FALSE;
+        (VOID)A222SuspendHardware(adapter, isFinal);
+    } else if (adapter != NULL) {
         A222DisableAllVectors(adapter);
+        KeFlushQueuedDpcs();
+        A222StopLinkMonitor(adapter);
     }
 
     return STATUS_SUCCESS;

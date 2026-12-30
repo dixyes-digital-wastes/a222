@@ -2,6 +2,8 @@
 
 #include "interrupt.h"
 #include "adapter.h"
+#include "command.h"
+#include "hw_init.h"
 #include "queue.h"
 #include "trace.h"
 
@@ -42,9 +44,17 @@ static BOOLEAN EvtMiscInterruptIsr(
     ULONG intSts = A222ReadReg(adapter, A222_MISC_VECTOR_INT_STS);
     ULONG cmdqSrc = A222ReadReg(adapter, A222_VECTOR0_CMDQ_SRC_REG);
 
-    ULONG resetPtpBits = intSts & (A222_VECTOR0_ALL_RESET_BITS | A222_VECTOR0_PTP_INT_BIT);
-    if (resetPtpBits != 0u) {
-        A222WriteReg(adapter, A222_MISC_RESET_STS_REG, resetPtpBits);
+    ULONG resetBits = intSts & A222_VECTOR0_ALL_RESET_BITS;
+    if (resetBits != 0u) {
+        // Block further CSQ traffic immediately; passive-level ResetWorkItem
+        // performs the 5ms IMP delay, 0x20700 clear, and SW_RST_RDY handshake.
+        SetCommandQueueDisabled(adapter, TRUE);
+        InterlockedOr(&adapter->PendingResetBits, (LONG)resetBits);
+    }
+
+    ULONG ptpBit = intSts & A222_VECTOR0_PTP_INT_BIT;
+    if (ptpBit != 0u) {
+        A222WriteReg(adapter, A222_MISC_RESET_STS_REG, ptpBit);
     }
 
     if ((cmdqSrc & A222_VECTOR0_RX_CMDQ_INT_BIT) != 0u) {
@@ -64,7 +74,21 @@ static VOID EvtMiscInterruptDpc(
 
     A222_INTERRUPT *interrupt = A222GetInterruptContext(wdfInterrupt);
     A222_ADAPTER *adapter = interrupt->Adapter;
-    if (adapter != NULL && adapter->ConfRegBase != NULL) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&adapter->MiscVectorEnabled, 0, 0) == 0) {
+        return;
+    }
+
+    if (InterlockedCompareExchange(&adapter->PendingResetBits, 0, 0) != 0) {
+        // Keep Misc vector 0 masked while async HW reset recovery runs.
+        A222ScheduleResetRecovery(adapter);
+        return;
+    }
+
+    if (InterlockedCompareExchange(&adapter->MiscVectorEnabled, 0, 0) != 0) {
         A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
     }
 }
@@ -265,9 +289,12 @@ VOID A222EnableMiscVector(
     if (enable) {
         A222WriteReg(adapter, A222_MISC_RESET_STS_REG, A222_VECTOR0_ALL_RESET_BITS);
         A222WriteReg(adapter, A222_VECTOR0_CMDQ_SRC_REG, 0u);
+        InterlockedExchange(&adapter->MiscVectorEnabled, 1);
         A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
     } else {
+        InterlockedExchange(&adapter->MiscVectorEnabled, 0);
         A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
+        (VOID)A222ReadReg(adapter, A222_MISC_VECTOR_REG_BASE);
     }
 }
 
@@ -322,6 +349,7 @@ VOID A222DisableAllVectors(
         return;
     }
 
+    InterlockedExchange(&adapter->MiscVectorEnabled, 0);
     A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
 
     for (ULONG vecId = 1u; vecId < adapter->ActiveInterruptCount; vecId++) {
@@ -329,4 +357,7 @@ VOID A222DisableAllVectors(
             A222WriteReg(adapter, A222DataVectorRegBase(vecId), 0u);
         }
     }
+
+    // Flush posted PCIe MMIO writes before callers call KeFlushQueuedDpcs.
+    (VOID)A222ReadReg(adapter, A222_MISC_VECTOR_REG_BASE);
 }

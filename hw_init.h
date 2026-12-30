@@ -31,3 +31,10 @@ NTSTATUS A222SetRssConfig(
 NTSTATUS A222QueryLinkStatus(_In_ A222_ADAPTER *adapter, _Out_ BOOLEAN *linkUp, _Out_ ULONG *speedMbps);
 NTSTATUS A222StartLinkMonitor(_In_ A222_ADAPTER *adapter);
 VOID A222StopLinkMonitor(_In_ A222_ADAPTER *adapter);
+
+NTSTATUS A222CreateResetWorkItem(_In_ A222_ADAPTER *adapter);
+VOID A222DeleteResetWorkItem(_In_ A222_ADAPTER *adapter);
+VOID A222ScheduleResetRecovery(_In_ A222_ADAPTER *adapter);
+BOOLEAN A222WaitHwResetDone(_In_ A222_ADAPTER *adapter, _In_ ULONG timeoutMs);
+NTSTATUS A222SuspendHardware(_In_ A222_ADAPTER *adapter, _In_ BOOLEAN isFinalPowerDown);
+NTSTATUS A222ResumeHardware(_In_ A222_ADAPTER *adapter);
