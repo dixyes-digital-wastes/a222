@@ -7,8 +7,8 @@
 ## 1. 构建环境
 
 - **Windows 宿主机**：
-  - Visual Studio 2022（勾选 *Desktop development with C++* 和 **MSVC ARM64 build tools** + ARM64 Spectre-mitigated libs）
-  - WDK `10.0.26100`：装独立 WDK 安装包，或者直接用 NuGet 拉（见下文 `packages.config`）
+  - Visual Studio 2026（或 2022，勾选 *Desktop development with C++* 和 **MSVC ARM64 build tools** + ARM64 Spectre-mitigated libs）
+  - WDK `10.0.28000`（VS 2026）/ `10.0.26100`（VS 2022）：装独立 WDK 安装包，或者直接用 NuGet 拉（`packages.config` 默认锁在 `10.0.28000.3231`）
 - **Linux / WSL（可选，跑纯 C 单测）**：
   - `gcc`、`make`
   - 跑 ARM64 交叉单测再加 `aarch64-linux-gnu-gcc` 和 `qemu-aarch64`
