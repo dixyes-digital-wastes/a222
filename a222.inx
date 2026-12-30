@@ -125,6 +125,22 @@ HKR, Ndi\params\*LsoV2IPv6,                    type,      0, "enum"
 HKR, Ndi\params\*LsoV2IPv6\enum,               "0",       0, %Disabled%
 HKR, Ndi\params\*LsoV2IPv6\enum,               "1",       0, %Enabled%
 
+HKR, Ndi\params\*PriorityVLANTag,              ParamDesc, 0, %PriorityVLANTag%
+HKR, Ndi\params\*PriorityVLANTag,              default,   0, "3"
+HKR, Ndi\params\*PriorityVLANTag,              type,      0, "enum"
+HKR, Ndi\params\*PriorityVLANTag\enum,         "0",       0, %PrioVlanDisabled%
+HKR, Ndi\params\*PriorityVLANTag\enum,         "1",       0, %PrioEnabled%
+HKR, Ndi\params\*PriorityVLANTag\enum,         "2",       0, %VlanEnabled%
+HKR, Ndi\params\*PriorityVLANTag\enum,         "3",       0, %PrioVlanEnabled%
+
+HKR, Ndi\params\VlanID,                        ParamDesc, 0, %VlanID%
+HKR, Ndi\params\VlanID,                        default,   0, "0"
+HKR, Ndi\params\VlanID,                        type,      0, "int"
+HKR, Ndi\params\VlanID,                        min,       0, "0"
+HKR, Ndi\params\VlanID,                        max,       0, "4094"
+HKR, Ndi\params\VlanID,                        step,      0, "1"
+HKR, Ndi\params\VlanID,                        base,      0, "10"
+
 [interrupt.reg]
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
@@ -189,3 +205,9 @@ UDPChksumOffv4 = "UDP Checksum Offload (IPv4)"
 UDPChksumOffv6 = "UDP Checksum Offload (IPv6)"
 LsoV2IPv4 = "Large Send Offload V2 (IPv4)"
 LsoV2IPv6 = "Large Send Offload V2 (IPv6)"
+PriorityVLANTag = "Priority & VLAN"
+PrioVlanDisabled = "Priority & VLAN Disabled"
+PrioEnabled = "Priority Enabled"
+VlanEnabled = "VLAN Enabled"
+PrioVlanEnabled = "Priority & VLAN Enabled"
+VlanID = "VLAN ID"

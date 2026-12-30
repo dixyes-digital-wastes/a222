@@ -729,6 +729,11 @@ static NTSTATUS ReleaseHardware(
     adapter->RssIndirInitialized = FALSE;
     WriteBooleanNoFence(&adapter->RssEnabled, FALSE);
     WriteULongNoFence(&adapter->RssProtocolType, 0u);
+    adapter->VlanConfigInitialized = FALSE;
+    adapter->PriorityTaggingEnabled = FALSE;
+    adapter->VlanTaggingEnabled = FALSE;
+    adapter->RxVlanStripEnabled = FALSE;
+    adapter->StaticVlanId = 0u;
 
     return status;
 }

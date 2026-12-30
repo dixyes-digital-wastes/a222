@@ -429,12 +429,57 @@ NTSTATUS AdapterStart(
                 }
             }
 
+            ULONG prioVlanCfg = 3u;
+            DECLARE_CONST_UNICODE_STRING(prioVlanName, L"*PriorityVLANTag");
+            ULONG queriedPrioVlan = 0u;
+            if (NT_SUCCESS(NetConfigurationQueryUlong(
+                    config,
+                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+                    &prioVlanName,
+                    &queriedPrioVlan)) &&
+                queriedPrioVlan <= 3u) {
+                prioVlanCfg = queriedPrioVlan;
+            }
+            adapter->PriorityTaggingEnabled = ((prioVlanCfg & 1u) != 0u) ? TRUE : FALSE;
+            adapter->VlanTaggingEnabled = ((prioVlanCfg & 2u) != 0u) ? TRUE : FALSE;
+
+            USHORT staticVlanId = 0u;
+            DECLARE_CONST_UNICODE_STRING(vlanIdName, L"VlanID");
+            ULONG queriedVlanId = 0u;
+            if (NT_SUCCESS(NetConfigurationQueryUlong(
+                    config,
+                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+                    &vlanIdName,
+                    &queriedVlanId)) &&
+                queriedVlanId <= HNS3_VLAN_MAX_VALID_VID) {
+                staticVlanId = (USHORT)queriedVlanId;
+            }
+            adapter->StaticVlanId = adapter->VlanTaggingEnabled ? staticVlanId : 0u;
+            adapter->VlanConfigInitialized = TRUE;
+
             NetConfigurationClose(config);
         } else {
+            adapter->PriorityTaggingEnabled = TRUE;
+            adapter->VlanTaggingEnabled = TRUE;
+            adapter->StaticVlanId = 0u;
+            adapter->VlanConfigInitialized = TRUE;
             A222LogInfo(
                 "AdapterStart: NetAdapterOpenConfiguration failed: 0x%08lx (using defaults)\n",
                 cfgStatus
             );
+        }
+    }
+
+    // Sync HW RX VLAN tag stripping (0x0F02) with *PriorityVLANTag setting.
+    {
+        BOOLEAN wantStrip = (adapter->PriorityTaggingEnabled || adapter->VlanTaggingEnabled)
+            ? TRUE : FALSE;
+        if (wantStrip != adapter->RxVlanStripEnabled) {
+            NTSTATUS stripStatus = A222SetRxVlanStrip(adapter, wantStrip);
+            if (!NT_SUCCESS(stripStatus)) {
+                A222LogError("AdapterStart: A222SetRxVlanStrip(%u) failed: 0x%08lx\n",
+                    wantStrip ? 1u : 0u, stripStatus);
+            }
         }
     }
 
@@ -528,6 +573,20 @@ NTSTATUS AdapterStart(
         // HNS3 v2 TSO header limit is 480B (L2+L3+L4); max TCP header is 60B -> L2+L3 <= 420B.
         gsoCaps.Layer4HeaderOffsetLimit = 420u;
         NetAdapterOffloadSetGsoCapabilities(adapter->NetAdapter, &gsoCaps);
+
+        // setup IEEE 802.1Q VLAN and 802.1p priority tagging offload capabilities
+        NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_FLAGS tagFlags = (NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_FLAGS)0;
+        if (adapter->PriorityTaggingEnabled) {
+            tagFlags |= NetAdapterOffloadIeee8021PriorityTaggingFlag;
+        }
+        if (adapter->VlanTaggingEnabled) {
+            tagFlags |= NetAdapterOffloadIeee8021VlanTaggingFlag;
+        }
+        if (tagFlags != (NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_FLAGS)0) {
+            NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_CAPABILITIES ieee8021qCaps;
+            NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_CAPABILITIES_INIT(&ieee8021qCaps, tagFlags);
+            NetAdapterOffloadSetIeee8021qTagCapabilities(adapter->NetAdapter, &ieee8021qCaps);
+        }
     }
 
     // setup RSS capabilities when multiple queues are active
@@ -591,7 +650,7 @@ NTSTATUS AdapterStart(
     }
 
     A222LogInfo(
-        "AdapterStart: MAC=%02x:%02x:%02x:%02x:%02x:%02x MaxSpeed=%llu bps MTU=%lu MaxFrame=%lu RxBuf=%u RxMaxFrame=%lu Queues=%u RSS=%u\n",
+        "AdapterStart: MAC=%02x:%02x:%02x:%02x:%02x:%02x MaxSpeed=%llu bps MTU=%lu MaxFrame=%lu RxBuf=%u RxMaxFrame=%lu Queues=%u RSS=%u 8021Q=(prio=%u vlan=%u strip=%u staticVid=%u)\n",
         adapter->CurrentAddress.Address[0],
         adapter->CurrentAddress.Address[1],
         adapter->CurrentAddress.Address[2],
@@ -604,7 +663,11 @@ NTSTATUS AdapterStart(
         adapter->RxBufSize,
         rxMaxFrame,
         adapter->ActiveQueueCount,
-        (adapter->RssSupported && adapter->ActiveQueueCount > 1u) ? 1u : 0u
+        (adapter->RssSupported && adapter->ActiveQueueCount > 1u) ? 1u : 0u,
+        adapter->PriorityTaggingEnabled ? 1u : 0u,
+        adapter->VlanTaggingEnabled ? 1u : 0u,
+        adapter->RxVlanStripEnabled ? 1u : 0u,
+        adapter->StaticVlanId
     );
 
     status = NetAdapterStart(adapter->NetAdapter);

@@ -87,6 +87,13 @@ typedef struct _A222_ADAPTER
     volatile BOOLEAN TxGsoIPv4Enabled;
     volatile BOOLEAN TxGsoIPv6Enabled;
 
+    // IEEE 802.1Q VLAN & priority tagging state
+    BOOLEAN VlanConfigInitialized;
+    BOOLEAN PriorityTaggingEnabled;
+    BOOLEAN VlanTaggingEnabled;
+    BOOLEAN RxVlanStripEnabled;
+    USHORT StaticVlanId;
+
     // RSS state
     BOOLEAN RssSupported;
     BOOLEAN RssIndirInitialized;

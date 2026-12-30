@@ -956,19 +956,26 @@ static NTSTATUS A222InitVlan(
 ) {
     NTSTATUS status;
 
-    // 0x1100 RMW #1: vlan_type = 0 (port), vf_id = 0 -> vlan_fe |= 0x0A
+    if (!adapter->VlanConfigInitialized) {
+        adapter->PriorityTaggingEnabled = TRUE;
+        adapter->VlanTaggingEnabled = TRUE;
+        adapter->RxVlanStripEnabled = TRUE;
+    }
+
+    // 0x1100 RMW #1: vlan_type = 0 (VF/vport 0 = PF), disable PF vport RX VLAN filter
+    // (clear HCLGE_FILTER_FE_EGRESS = 0x0A) so all VIDs 0..4094 pass to NetAdapterCx.
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_FILTER_CTRL, TRUE);
         A222VlanFilterCtrlCmd *req = (A222VlanFilterCtrlCmd *)desc.data;
-        req->vlanType = 0u;
+        req->vlanType = HNS3_VLAN_FILTER_TYPE_VF;
         req->vfId = 0u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
         }
 
-        req->vlanFe |= 0x0Au;
+        req->vlanFe &= (BYTE)(0xFFu ^ HNS3_VLAN_FILTER_FE_EGRESS);
         A222ReuseCmdDesc(&desc, FALSE);
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -976,23 +983,20 @@ static NTSTATUS A222InitVlan(
         }
     }
 
-    // 0x1100 RMW #2: vlan_type = 1 (vport), vf_id = 0
+    // 0x1100 RMW #2: vlan_type = 1 (PORT), disable port RX VLAN filter
+    // (clear HCLGE_FILTER_FE_INGRESS = 0x05) so trunk/Hyper-V/802.1Q frames are not dropped.
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_FILTER_CTRL, TRUE);
         A222VlanFilterCtrlCmd *req = (A222VlanFilterCtrlCmd *)desc.data;
-        req->vlanType = 1u;
+        req->vlanType = HNS3_VLAN_FILTER_TYPE_PORT;
         req->vfId = 0u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
         }
 
-        if (adapter->Config.VLANFilteringCapability == 1u) {
-            req->vlanFe &= (BYTE)0xFAu;
-        } else {
-            req->vlanFe |= 0x05u;
-        }
+        req->vlanFe &= (BYTE)(0xFFu ^ HNS3_VLAN_FILTER_FE_INGRESS);
         A222ReuseCmdDesc(&desc, FALSE);
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -1028,12 +1032,12 @@ static NTSTATUS A222InitVlan(
         }
     }
 
-    // 0x0F01: Port TX VLAN config
+    // 0x0F01: Port TX VLAN config (accept tagged/untagged, port-based insertion off)
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_PORT_TX_CFG, FALSE);
         A222VportVtagTxCfgCmd *req = (A222VportVtagTxCfgCmd *)desc.data;
-        req->vportVlanCfg = 0xE3u;
+        req->vportVlanCfg = HNS3_VPORT_TX_CFG_DEF;
         req->vfBitmap[0] = 0x01u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -1041,17 +1045,10 @@ static NTSTATUS A222InitVlan(
         }
     }
 
-    // 0x0F02: Port RX VLAN config (no RX VLAN strip in MVP)
-    {
-        A222CmdDesc desc;
-        A222InitCmdDesc(&desc, A222_OPC_VLAN_PORT_RX_CFG, FALSE);
-        A222VportVtagRxCfgCmd *req = (A222VportVtagRxCfgCmd *)desc.data;
-        req->vportVlanCfg = 0x00u;
-        req->vfBitmap[0] = 0x01u;
-        status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
-        if (!NT_SUCCESS(status)) {
-            return status;
-        }
+    // 0x0F02: Port RX VLAN config (strip outer/single 802.1Q tag into RX descriptor)
+    status = A222SetRxVlanStrip(adapter, adapter->RxVlanStripEnabled);
+    if (!NT_SUCCESS(status)) {
+        return status;
     }
 
     // 0x1102: Add VLAN 0 to VF/vport 0 filter (2 descriptors)
@@ -2215,6 +2212,44 @@ NTSTATUS A222SetMtu(
     A222LogInfo("MTU set: mtu=%lu mps=%lu rxBufSize=%u\n", mtuSize, mps, adapter->RxBufSize);
 
 out:
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetRxVlanStrip(
+    A222_ADAPTER *adapter,
+    BOOLEAN enable
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingBoolean(enable, "Enable")
+    );
+
+    if (!A222IsCsqReady(adapter)) {
+        adapter->RxVlanStripEnabled = enable;
+        TraceExitResult(STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_VLAN_PORT_RX_CFG, FALSE);
+    A222VportVtagRxCfgCmd *req = (A222VportVtagRxCfgCmd *)desc.data;
+    req->vportVlanCfg = enable ? HNS3_VPORT_RX_STRIP_TAG2 : 0x00u;
+    req->vfBitmap[0] = 0x01u;
+
+    NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222SetRxVlanStrip(%u) failed: 0x%08lx\n", enable ? 1u : 0u, status);
+    } else {
+        adapter->RxVlanStripEnabled = enable;
+        A222LogInfo(
+            "RX VLAN strip %s (0x0F02 cfg=0x%02x)\n",
+            enable ? "enabled" : "disabled",
+            req->vportVlanCfg
+        );
+    }
+
     TraceExitResult(status);
     return status;
 }

@@ -28,6 +28,8 @@ C_ASSERT(NetPacketHashProtocolTypeIPv6 == HNS3_RSS_PROTO_IPV6);
 C_ASSERT(NetPacketHashProtocolTypeIPv6Extensions == HNS3_RSS_PROTO_IPV6_EXT);
 C_ASSERT(NetPacketHashProtocolTypeTcp == HNS3_RSS_PROTO_TCP);
 C_ASSERT(NetPacketHashProtocolTypeUdp == HNS3_RSS_PROTO_UDP);
+C_ASSERT(NetPacketTxIeee8021qActionFlagPriorityRequired == HNS3_TX_VLAN_FLAG_PRIORITY);
+C_ASSERT(NetPacketTxIeee8021qActionFlagVlanRequired == HNS3_TX_VLAN_FLAG_VLAN);
 
 struct _A222_TX_QUEUE
 {
@@ -38,6 +40,7 @@ struct _A222_TX_QUEUE
     NET_EXTENSION ChecksumExt;
     NET_EXTENSION VirtualAddressExt;
     NET_EXTENSION GsoExt;
+    NET_EXTENSION Ieee8021QExt;
 
     WDFCOMMONBUFFER PadBuffer;
     PHYSICAL_ADDRESS PadBufferPa;
@@ -69,6 +72,7 @@ struct _A222_RX_QUEUE
     NET_EXTENSION VirtualAddressExt;
     NET_EXTENSION ChecksumExt;
     NET_EXTENSION HashExt;
+    NET_EXTENSION Ieee8021QExt;
 
     USHORT TqpId;
     USHORT DescCount;
@@ -428,6 +432,25 @@ static BOOLEAN A222SwCompleteUdpChecksum(
     return A222WritePacketU16(fr, fragIndex, fragCount, vaExt, l4Offset + 6u, csum);
 }
 
+static inline VOID A222ApplyTxVlanToDesc(
+    _Inout_ A222PacketDesc *d,
+    _In_ BOOLEAN insertVlan,
+    _In_ USHORT txVlanTci,
+    _In_ BOOLEAN inlineHasVlan
+) {
+    if (!insertVlan) {
+        return;
+    }
+
+    if (inlineHasVlan) {
+        d->tx.outerVLANTag = txVlanTci;
+        d->tx.olTypeVLANLenMSec |= HNS3_TXD_OVLAN_BIT;
+    } else {
+        d->tx.vlanTag = txVlanTci;
+        d->tx.typeCSVLANTSOLen |= HNS3_TXD_VLAN_BIT;
+    }
+}
+
 /* ============================================================================
  * TX Queue
  * ============================================================================ */
@@ -539,6 +562,14 @@ NTSTATUS A222CreateTxQueue(
     );
     NetTxQueueGetExtension(queue, &extQuery, &tx->GsoExt);
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_IEEE8021Q_NAME,
+        NET_PACKET_EXTENSION_IEEE8021Q_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetTxQueueGetExtension(queue, &extQuery, &tx->Ieee8021QExt);
+
     const NET_RING *pr = NetRingCollectionGetPacketRing(tx->Rings);
     tx->PacketRingSize = pr->NumberOfElements;
 
@@ -622,7 +653,7 @@ NTSTATUS A222CreateTxQueue(
     }
 
     A222LogInfo(
-        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx csumExt=%u vaExt=%u gsoExt=%u\n",
+        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx csumExt=%u vaExt=%u gsoExt=%u vlanExt=%u\n",
         tx->TqpId,
         tx->DescCount,
         tx->PacketRingSize,
@@ -630,7 +661,8 @@ NTSTATUS A222CreateTxQueue(
         (unsigned long long)tx->PadBufferPa.QuadPart,
         tx->ChecksumExt.Enabled ? 1u : 0u,
         tx->VirtualAddressExt.Enabled ? 1u : 0u,
-        tx->GsoExt.Enabled ? 1u : 0u
+        tx->GsoExt.Enabled ? 1u : 0u,
+        tx->Ieee8021QExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -800,6 +832,59 @@ static VOID EvtTxQueueAdvance(
             continue;
         }
 
+        BOOLEAN insertVlan = FALSE;
+        USHORT txVlanTci = 0u;
+        BOOLEAN inlineHasVlan = FALSE;
+        {
+            UINT8 txTagging = 0u;
+            UINT8 txPcp = 0u;
+            USHORT txVid = 0u;
+            if (tx->Ieee8021QExt.Enabled) {
+                const NET_PACKET_IEEE8021Q *pktVlan =
+                    NetExtensionGetPacketIeee8021Q(&tx->Ieee8021QExt, pr->NextIndex);
+                if (pktVlan != NULL) {
+                    txTagging = (UINT8)pktVlan->TxTagging;
+                    txPcp = (UINT8)pktVlan->PriorityCodePoint;
+                    txVid = (USHORT)pktVlan->VlanIdentifier;
+                }
+            }
+
+            ULONG vlanAction = hns3_tx_vlan_resolve(
+                txTagging,
+                txPcp,
+                txVid,
+                adapter->PriorityTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+                adapter->VlanTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+                adapter->StaticVlanId,
+                &txVlanTci
+            );
+            if (vlanAction == HNS3_TX_VLAN_DROP) {
+                A222LogError("TX queue %u: dropping packet with reserved VID=%u\n", tx->TqpId, txVid);
+                tx->PacketBdCounts[pr->NextIndex] = 0u;
+                tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                continue;
+            }
+            if (vlanAction == HNS3_TX_VLAN_INSERT) {
+                insertVlan = TRUE;
+                if (totalLen >= 14u && tx->VirtualAddressExt.Enabled) {
+                    UCHAR etype[2] = { 0u, 0u };
+                    if (A222ReadPacketBytes(
+                            fr,
+                            pkt->FragmentIndex,
+                            pkt->FragmentCount,
+                            &tx->VirtualAddressExt,
+                            12u,
+                            etype,
+                            2u) &&
+                        etype[0] == 0x81u && etype[1] == 0x00u) {
+                        inlineHasVlan = TRUE;
+                    }
+                }
+            }
+        }
+
         ULONG gsoMss = 0u;
         if (tx->GsoExt.Enabled && pkt->Layout.Layer4Type == NetPacketLayer4TypeTcp) {
             const NET_PACKET_GSO *pktGso =
@@ -950,6 +1035,7 @@ static VOID EvtTxQueueAdvance(
                 d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
                 d->tx.paylenOL4Checksum = paylenField;
                 d->tx.mssHWChecksum = mssField;
+                A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
                 d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
                 tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
 
@@ -1013,6 +1099,7 @@ static VOID EvtTxQueueAdvance(
                         d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
                         d->tx.paylenOL4Checksum = paylenField;
                         d->tx.mssHWChecksum = mssField;
+                        A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
                     }
                     written++;
 
@@ -1240,6 +1327,7 @@ static VOID EvtTxQueueAdvance(
             d->tx.sendSize = (USHORT)sendLen;
             d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
             d->tx.paylenOL4Checksum = sendLen;
+            A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
             d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
             tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
 
@@ -1265,6 +1353,7 @@ static VOID EvtTxQueueAdvance(
                 if (written == 0u) {
                     d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
                     d->tx.paylenOL4Checksum = needPad ? A222_MIN_TX_LEN : totalLen;
+                    A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
                 }
                 written++;
 
@@ -1605,6 +1694,14 @@ NTSTATUS A222CreateRxQueue(
     );
     NetRxQueueGetExtension(queue, &extQuery, &rx->HashExt);
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_IEEE8021Q_NAME,
+        NET_PACKET_EXTENSION_IEEE8021Q_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->Ieee8021QExt);
+
     const NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
     USHORT rxDescCount = A222ComputeRxDescCount(adapter, fr->NumberOfElements);
     if (rxDescCount < A222_MIN_TQP_DESC_NUM) {
@@ -1627,7 +1724,7 @@ NTSTATUS A222CreateRxQueue(
     }
 
     A222LogInfo(
-        "Created RX queue %u: descCount=%u pktRing=%u fragRing=%u rxBuf=%u bdType=%lu vaExt=%u csumExt=%u hashExt=%u\n",
+        "Created RX queue %u: descCount=%u pktRing=%u fragRing=%u rxBuf=%u bdType=%lu vaExt=%u csumExt=%u hashExt=%u vlanExt=%u\n",
         rx->TqpId,
         rx->DescCount,
         NetRingCollectionGetPacketRing(rx->Rings)->NumberOfElements,
@@ -1636,7 +1733,8 @@ NTSTATUS A222CreateRxQueue(
         rx->RxBdLenType,
         rx->VirtualAddressExt.Enabled ? 1u : 0u,
         rx->ChecksumExt.Enabled ? 1u : 0u,
-        rx->HashExt.Enabled ? 1u : 0u
+        rx->HashExt.Enabled ? 1u : 0u,
+        rx->Ieee8021QExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -1872,6 +1970,7 @@ static VOID EvtRxQueueAdvance(
         ULONG l234 = ReadULongNoFence(&lastDesc->rx.l234Info);
         USHORT pktLen = ReadUShortNoFence(&lastDesc->rx.pktLen);
         ULONG rssHash = ReadULongNoFence(&lastDesc->rx.rssHash);
+        USHORT rxVlanTag = ReadUShortNoFence(&lastDesc->rx.vlanTag);
         ULONG olInfo = ReadULongNoFence(&lastDesc->rx.olInfo);
 
         NET_FRAGMENT *firstFrag = NetRingGetFragmentAtIndex(fr, fr->BeginIndex);
@@ -1884,10 +1983,28 @@ static VOID EvtRxQueueAdvance(
         }
         USHORT maxTotalLen = (USHORT)maxFrameAllowed;
 
+        UINT8 rxRawPcp = 0u;
+        UINT16 rxRawVid = 0u;
+        hns3_bool_t rxHasVlan = hns3_rx_vlan_decode(l234, rxVlanTag, olInfo, &rxRawPcp, &rxRawVid);
+        UINT8 rxReportPcp = 0u;
+        UINT16 rxReportVid = 0u;
+        BOOLEAN rxVlanAccepted = hns3_rx_vlan_filter(
+            rxHasVlan,
+            rxRawPcp,
+            rxRawVid,
+            adapter->PriorityTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+            adapter->VlanTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+            adapter->StaticVlanId,
+            ReadBooleanNoFence(&adapter->PromiscUc) ? HNS3_TRUE : HNS3_FALSE,
+            &rxReportPcp,
+            &rxReportVid
+        ) ? TRUE : FALSE;
+
         BOOLEAN packetValid = (
             foundFe &&
             !rx->DropUntilFe &&
             fragCapOk &&
+            rxVlanAccepted &&
             !hns3_rx_bd_has_error(l234, pktLen, maxTotalLen) &&
             hns3_rx_validate_sg_lengths(bdSizes, bdCount, pktLen, rx->RxBufSize, maxTotalLen))
             ? TRUE : FALSE;
@@ -2012,6 +2129,16 @@ static VOID EvtRxQueueAdvance(
                 } else {
                     pktHash->ProtocolType = NetPacketHashProtocolTypeNone;
                     pktHash->HashValue = 0u;
+                }
+            }
+
+            if (rx->Ieee8021QExt.Enabled) {
+                NET_PACKET_IEEE8021Q *pktVlan =
+                    NetExtensionGetPacketIeee8021Q(&rx->Ieee8021QExt, pr->BeginIndex);
+                RtlZeroMemory(pktVlan, sizeof(*pktVlan));
+                if (rxHasVlan) {
+                    pktVlan->PriorityCodePoint = (UINT16)(rxReportPcp & 0x7u);
+                    pktVlan->VlanIdentifier = (UINT16)(rxReportVid & 0x0FFFu);
                 }
             }
         } else {
