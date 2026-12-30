@@ -1096,6 +1096,170 @@ static void test_rx_validate_sg_lengths(void) {
     ASSERT_TRUE(!hns3_rx_validate_sg_lengths(sg_1bd, 1u, 1514u, 0u, 1526u));
 }
 
+static void test_tx_tso_encode(void) {
+    uint32_t type_word = 0u;
+    uint32_t paylen = 0u;
+    uint16_t mss_field = 0u;
+
+    /* IPv4 TCP TSO: 14B Eth (7), 20B IPv4 (5), 20B TCP (5), total 64054B -> paylen 64000, MSS 1460 */
+    ASSERT_TRUE(hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 64054u, 1460u,
+                                   &type_word, &paylen, &mss_field));
+    /* L3T=2, L4T=1<<2 (4), L3CS=0x10, L4CS=0x20, TSO=0x80 -> low byte 0xB6; L2=7, L3=5, L4=5 */
+    ASSERT_EQ(type_word, 0x050507B6u);
+    ASSERT_EQ(paylen, 64000u);
+    ASSERT_EQ(mss_field, 1460u);
+
+    /* IPv6 TCP TSO: 14B Eth (7), 40B IPv6 (10), 32B TCP (8), total 32854B -> paylen 32768, MSS 1440 */
+    ASSERT_TRUE(hns3_tx_tso_encode(HNS3_TXD_L3T_IPV6, 14u, 40u, 32u, 32854u, 1440u,
+                                   &type_word, &paylen, &mss_field));
+    /* L3T=1, L4T=1<<2 (4), L3CS=0, L4CS=0x20, TSO=0x80 -> low byte 0xA5; L2=7, L3=10(0x0A), L4=8 */
+    ASSERT_EQ(type_word, 0x080A07A5u);
+    ASSERT_EQ(paylen, 32768u);
+    ASSERT_EQ(mss_field, 1440u);
+
+    /* Jumbo MSS boundary (9668) and min MSS boundary (256) */
+    ASSERT_TRUE(hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 20000u, 9668u,
+                                   &type_word, &paylen, &mss_field));
+    ASSERT_EQ(mss_field, 9668u);
+    ASSERT_TRUE(hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 600u, 256u,
+                                   &type_word, &paylen, &mss_field));
+    ASSERT_EQ(mss_field, 256u);
+
+    /* Reject invalid MSS, header len > 480, zero paylen, invalid L3 type, unaligned lengths */
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 1000u, 255u,
+                                    &type_word, &paylen, &mss_field));
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 20000u, 9669u,
+                                    &type_word, &paylen, &mss_field));
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 20u, 54u, 1460u,
+                                    &type_word, &paylen, &mss_field));
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV6, 14u, 440u, 28u, 2000u, 1440u,
+                                    &type_word, &paylen, &mss_field)); /* hdr 482 > 480 */
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_NONE, 14u, 20u, 20u, 2000u, 1460u,
+                                    &type_word, &paylen, &mss_field));
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 15u, 20u, 20u, 2000u, 1460u,
+                                    &type_word, &paylen, &mss_field));
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV4, 14u, 20u, 64u, 2000u, 1460u,
+                                    &type_word, &paylen, &mss_field)); /* TCP hdr > 60 */
+    ASSERT_TRUE(!hns3_tx_tso_encode(HNS3_TXD_L3T_IPV6, 14u, 20u, 20u, 2000u, 1440u,
+                                    &type_word, &paylen, &mss_field)); /* IPv6 L3 < 40 */
+}
+
+static void test_tso_sliding_window_linearize(void) {
+    /* <= 8 BDs: never needs linearize if each BD <= 65535 */
+    const uint32_t small_8[8] = { 54u, 100u, 100u, 100u, 100u, 100u, 100u, 100u };
+    ASSERT_TRUE(!hns3_tso_needs_linearize(small_8, 8u, 54u, 1460u));
+
+    /* Standard 16x4KB page TSO (64KB): easily satisfies 8-BD window */
+    uint32_t pages_17[17];
+    pages_17[0] = 54u;
+    for (int i = 1; i < 17; i++) pages_17[i] = 4096u;
+    ASSERT_TRUE(!hns3_tso_needs_linearize(pages_17, 17u, 54u, 1460u));
+
+    /* Violation 1: first 8 BDs sum < hdr_len + mss (54 + 1460 = 1514) */
+    const uint32_t bad_first_win[9] = { 54u, 200u, 200u, 200u, 200u, 200u, 200u, 259u, 4096u };
+    ASSERT_TRUE(hns3_tso_needs_linearize(bad_first_win, 9u, 54u, 1460u)); /* sum=1513 < 1514 */
+
+    /* Exact boundary pass on first 8 BDs (sum == 1514), and window [1..7] = 1460 >= 1460 */
+    const uint32_t exact_first_win[9] = { 54u, 200u, 200u, 200u, 200u, 200u, 200u, 260u, 100u };
+    ASSERT_TRUE(!hns3_tso_needs_linearize(exact_first_win, 9u, 54u, 1460u));
+
+    /* Violation 2: middle 7-BD window [2..8] sum = 7*200 = 1400 < 1460 */
+    const uint32_t bad_mid_win[10] = { 54u, 4096u, 200u, 200u, 200u, 200u, 200u, 200u, 200u, 4096u };
+    ASSERT_TRUE(hns3_tso_needs_linearize(bad_mid_win, 10u, 54u, 1460u));
+
+    /* Trailing 7 BDs exempt from mss minimum (final segment can be short) */
+    const uint32_t short_tail[10] = { 54u, 2000u, 2000u, 100u, 100u, 100u, 100u, 100u, 100u, 100u };
+    ASSERT_TRUE(!hns3_tso_needs_linearize(short_tail, 10u, 54u, 1460u));
+
+    /* Over 63 BDs or single BD > 65535 must linearize */
+    uint32_t over_64[64];
+    for (int i = 0; i < 64; i++) over_64[i] = 1024u;
+    ASSERT_TRUE(hns3_tso_needs_linearize(over_64, 64u, 54u, 1460u));
+
+    const uint32_t over_bd_size[1] = { 65536u };
+    ASSERT_TRUE(hns3_tso_needs_linearize(over_bd_size, 1u, 54u, 1460u));
+}
+
+static void test_mdio_phy_helpers(void) {
+    ASSERT_EQ(hns3_mdio_ctrl_byte(HNS3_FALSE), 0x0Bu);
+    ASSERT_EQ(hns3_mdio_ctrl_byte(HNS3_TRUE), 0x13u);
+
+    ASSERT_TRUE(!hns3_phy_id_valid(0xFFFFu, 0xFFFFu));
+    ASSERT_TRUE(!hns3_phy_id_valid(0x0000u, 0x0000u));
+    ASSERT_TRUE(hns3_phy_id_valid(0x0141u, 0x0DD1u)); /* Marvell 88E1512 */
+
+    hns3_phy_link_t link;
+
+    /* Link down */
+    hns3_phy_resolve_link(HNS3_BMCR_ANENABLE, 0x7949u, 0x01E1u, 0x45E1u, 0x0300u, 0x3800u, &link);
+    ASSERT_TRUE(!link.link_up);
+    ASSERT_EQ(link.speed_mbps, 0u);
+
+    /* AN enabled but not yet complete -> treat link as down until ANEGCOMPLETE */
+    hns3_phy_resolve_link(HNS3_BMCR_ANENABLE | HNS3_BMCR_SPEED100,
+                          HNS3_BMSR_LSTATUS,
+                          HNS3_ANAR_100FULL, HNS3_ANAR_100FULL,
+                          HNS3_GBCR_1000FULL, HNS3_GBSR_1000FULL, &link);
+    ASSERT_TRUE(!link.link_up);
+    ASSERT_EQ(link.speed_mbps, 0u);
+
+    /* 1000M Full + symmetric pause */
+    hns3_phy_resolve_link(HNS3_BMCR_ANENABLE,
+                          HNS3_BMSR_LSTATUS | HNS3_BMSR_ANEGCOMPLETE,
+                          HNS3_ANAR_100FULL | HNS3_ANAR_PAUSE_CAP,
+                          HNS3_ANAR_100FULL | HNS3_ANAR_PAUSE_CAP,
+                          HNS3_GBCR_1000FULL,
+                          HNS3_GBSR_1000FULL,
+                          &link);
+    ASSERT_TRUE(link.link_up);
+    ASSERT_EQ(link.speed_mbps, 1000u);
+    ASSERT_TRUE(link.full_duplex);
+    ASSERT_TRUE(link.tx_pause);
+    ASSERT_TRUE(link.rx_pause);
+
+    /* 100M Half -> pause must be disabled */
+    hns3_phy_resolve_link(HNS3_BMCR_ANENABLE,
+                          HNS3_BMSR_LSTATUS | HNS3_BMSR_ANEGCOMPLETE,
+                          HNS3_ANAR_100HALF | HNS3_ANAR_PAUSE_CAP,
+                          HNS3_ANAR_100HALF | HNS3_ANAR_PAUSE_CAP,
+                          0u, 0u, &link);
+    ASSERT_TRUE(link.link_up);
+    ASSERT_EQ(link.speed_mbps, 100u);
+    ASSERT_TRUE(!link.full_duplex);
+    ASSERT_TRUE(!link.tx_pause);
+    ASSERT_TRUE(!link.rx_pause);
+
+    /* 10M Full + asymmetric RX-only pause (local PAUSE+ASYM, partner ASYM only) */
+    hns3_phy_resolve_link(HNS3_BMCR_ANENABLE,
+                          HNS3_BMSR_LSTATUS | HNS3_BMSR_ANEGCOMPLETE,
+                          HNS3_ANAR_10FULL | HNS3_ANAR_PAUSE_CAP | HNS3_ANAR_PAUSE_ASYM,
+                          HNS3_ANAR_10FULL | HNS3_ANAR_PAUSE_ASYM,
+                          0u, 0u, &link);
+    ASSERT_TRUE(link.link_up);
+    ASSERT_EQ(link.speed_mbps, 10u);
+    ASSERT_TRUE(link.full_duplex);
+    ASSERT_TRUE(!link.tx_pause);
+    ASSERT_TRUE(link.rx_pause);
+
+    /* Forced mode (AN disabled): 100M Full */
+    hns3_phy_resolve_link(HNS3_BMCR_SPEED100 | HNS3_BMCR_FULLDPLX,
+                          HNS3_BMSR_LSTATUS,
+                          0u, 0u, 0u, 0u, &link);
+    ASSERT_TRUE(link.link_up);
+    ASSERT_EQ(link.speed_mbps, 100u);
+    ASSERT_TRUE(link.full_duplex);
+}
+
+static void test_misc_reset_classify(void) {
+    ASSERT_EQ(hns3_misc_reset_classify(0u), HNS3_RESET_NONE);
+    ASSERT_EQ(hns3_misc_reset_classify(1u << 6), HNS3_RESET_CORE);
+    ASSERT_EQ(hns3_misc_reset_classify(1u << 5), HNS3_RESET_GLOBAL);
+    ASSERT_EQ(hns3_misc_reset_classify(1u << 7), HNS3_RESET_IMP);
+    /* Priority: IMP > GLOBAL > CORE */
+    ASSERT_EQ(hns3_misc_reset_classify((1u << 5) | (1u << 6)), HNS3_RESET_GLOBAL);
+    ASSERT_EQ(hns3_misc_reset_classify((1u << 7) | (1u << 5) | (1u << 6)), HNS3_RESET_IMP);
+}
+
 int main(void) {
     RUN_TEST(test_struct_layout);
     RUN_TEST(test_csq_next_index);
@@ -1124,6 +1288,10 @@ int main(void) {
     RUN_TEST(test_rx_csum_eval);
     RUN_TEST(test_rss_hash_protocol_and_tuples);
     RUN_TEST(test_rx_validate_sg_lengths);
+    RUN_TEST(test_tx_tso_encode);
+    RUN_TEST(test_tso_sliding_window_linearize);
+    RUN_TEST(test_mdio_phy_helpers);
+    RUN_TEST(test_misc_reset_classify);
 
     TEST_SUMMARY();
     return tf_tests_failed == 0 ? 0 : 1;

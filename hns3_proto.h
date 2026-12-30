@@ -1039,4 +1039,290 @@ static inline hns3_bool_t hns3_rx_validate_sg_lengths(
     return (sum == (uint32_t)pkt_len) ? HNS3_TRUE : HNS3_FALSE;
 }
 
+/* ---------- Stage 4: TX TSO / GSO helpers (HNS3 v2) ---------- */
+
+#define HNS3_TXD_TSO_BIT          (1u << 7)
+#define HNS3_TSO_MSS_MIN          256u
+#define HNS3_TSO_MSS_MAX          9668u
+#define HNS3_MAX_NON_TSO_BD_NUM   8u
+#define HNS3_MAX_TSO_BD_NUM       63u
+#define HNS3_MAX_TSO_SIZE         1048576u
+#define HNS3_MAX_TSO_HDR_LEN      480u
+#define HNS3_MAX_BD_SIZE          65535u
+
+static inline hns3_bool_t hns3_tx_tso_encode(
+    uint8_t l3_type,
+    uint16_t l2_len_bytes,
+    uint16_t l3_len_bytes,
+    uint16_t l4_len_bytes,
+    uint32_t total_len_bytes,
+    uint32_t mss_bytes,
+    uint32_t *out_type_cs_tso_len,
+    uint32_t *out_paylen,
+    uint16_t *out_mss_field
+) {
+    uint32_t hdr_len;
+    uint32_t paylen;
+    uint32_t val;
+
+    if (out_type_cs_tso_len == NULL || out_paylen == NULL || out_mss_field == NULL) {
+        return HNS3_FALSE;
+    }
+
+    if (l3_type != HNS3_TXD_L3T_IPV4 && l3_type != HNS3_TXD_L3T_IPV6) {
+        return HNS3_FALSE;
+    }
+    if (l2_len_bytes == 0u || l2_len_bytes > 510u || (l2_len_bytes & 1u) != 0u) {
+        return HNS3_FALSE;
+    }
+    if (l3_len_bytes < 20u || l3_len_bytes > 1020u || (l3_len_bytes & 3u) != 0u) {
+        return HNS3_FALSE;
+    }
+    if (l3_type == HNS3_TXD_L3T_IPV6 && l3_len_bytes < 40u) {
+        return HNS3_FALSE;
+    }
+    if (l4_len_bytes < 20u || l4_len_bytes > 60u || (l4_len_bytes & 3u) != 0u) {
+        return HNS3_FALSE;
+    }
+
+    hdr_len = (uint32_t)l2_len_bytes + (uint32_t)l3_len_bytes + (uint32_t)l4_len_bytes;
+    if (hdr_len > HNS3_MAX_TSO_HDR_LEN || total_len_bytes <= hdr_len) {
+        return HNS3_FALSE;
+    }
+
+    paylen = total_len_bytes - hdr_len;
+    if (paylen == 0u || paylen > HNS3_MAX_TSO_SIZE) {
+        return HNS3_FALSE;
+    }
+    if (mss_bytes < HNS3_TSO_MSS_MIN || mss_bytes > HNS3_TSO_MSS_MAX) {
+        return HNS3_FALSE;
+    }
+
+    val = (uint32_t)(l3_type & 0x03u);
+    val |= ((uint32_t)(HNS3_TXD_L4T_TCP & 0x03u)) << 2;
+    if (l3_type == HNS3_TXD_L3T_IPV4) {
+        val |= HNS3_TXD_L3CS_BIT;
+    }
+    val |= HNS3_TXD_L4CS_BIT;
+    val |= HNS3_TXD_TSO_BIT;
+    val |= (((uint32_t)l2_len_bytes >> 1) & 0xFFu) << 8;
+    val |= (((uint32_t)l3_len_bytes >> 2) & 0xFFu) << 16;
+    val |= (((uint32_t)l4_len_bytes >> 2) & 0xFFu) << 24;
+
+    *out_type_cs_tso_len = val;
+    *out_paylen = paylen;
+    *out_mss_field = (uint16_t)(mss_bytes & 0x3FFFu);
+    return HNS3_TRUE;
+}
+
+/* HNS3 v2 TSO sliding-window erratum check (mirrors Linux hns3_skb_need_linearized):
+ * When bd_count > 8, HW fetches BDs in 8-BD windows and requires:
+ *   1. bd_count <= 63 (HNS3_MAX_TSO_BD_NUM)
+ *   2. sum(bd_sizes[0..7]) >= hdr_len + mss
+ *   3. For every i in [0 .. bd_count - 9]: sum(bd_sizes[i+1..i+7]) >= mss
+ * Also returns HNS3_TRUE if any single BD exceeds HNS3_MAX_BD_SIZE (65535). */
+static inline hns3_bool_t hns3_tso_needs_linearize(
+    const uint32_t *bd_sizes,
+    uint16_t bd_count,
+    uint32_t hdr_len,
+    uint32_t mss
+) {
+    uint16_t i;
+    uint32_t win_sum;
+
+    if (bd_sizes == NULL || bd_count == 0u || bd_count > HNS3_MAX_TSO_BD_NUM || mss == 0u) {
+        return HNS3_TRUE;
+    }
+
+    for (i = 0u; i < bd_count; i++) {
+        if (bd_sizes[i] == 0u || bd_sizes[i] > HNS3_MAX_BD_SIZE) {
+            return HNS3_TRUE;
+        }
+    }
+
+    if (bd_count <= HNS3_MAX_NON_TSO_BD_NUM) {
+        return HNS3_FALSE;
+    }
+
+    win_sum = 0u;
+    for (i = 0u; i < HNS3_MAX_NON_TSO_BD_NUM; i++) {
+        win_sum += bd_sizes[i];
+    }
+    if (win_sum < hdr_len + mss) {
+        return HNS3_TRUE;
+    }
+
+    for (i = 0u; i + HNS3_MAX_NON_TSO_BD_NUM < bd_count; i++) {
+        win_sum -= bd_sizes[i];
+        if (win_sum < mss) {
+            return HNS3_TRUE;
+        }
+        win_sum += bd_sizes[i + HNS3_MAX_NON_TSO_BD_NUM];
+    }
+
+    return HNS3_FALSE;
+}
+
+/* ---------- Stage 4: Clause-22 MDIO PHY helpers ---------- */
+
+#define HNS3_MDIO_CTRL_WRITE      0x0Bu /* START(1) | ST_C22(1<<1) | OP_WR(1<<3) */
+#define HNS3_MDIO_CTRL_READ       0x13u /* START(1) | ST_C22(1<<1) | OP_RD(2<<3) */
+#define HNS3_MDIO_MAX_PHY_ADDR    32u
+
+#define HNS3_PHY_REG_BMCR         0x00u
+#define HNS3_PHY_REG_BMSR         0x01u
+#define HNS3_PHY_REG_PHYSID1      0x02u
+#define HNS3_PHY_REG_PHYSID2      0x03u
+#define HNS3_PHY_REG_ANAR         0x04u
+#define HNS3_PHY_REG_ANLPAR       0x05u
+#define HNS3_PHY_REG_GBCR         0x09u
+#define HNS3_PHY_REG_GBSR         0x0Au
+
+#define HNS3_BMCR_SPEED1000       0x0040u
+#define HNS3_BMCR_FULLDPLX        0x0100u
+#define HNS3_BMCR_ANRESTART       0x0200u
+#define HNS3_BMCR_PDOWN           0x0800u
+#define HNS3_BMCR_ANENABLE        0x1000u
+#define HNS3_BMCR_SPEED100        0x2000u
+#define HNS3_BMCR_LOOPBACK        0x4000u
+#define HNS3_BMCR_RESET           0x8000u
+
+#define HNS3_BMSR_LSTATUS         0x0004u
+#define HNS3_BMSR_ANEGCOMPLETE    0x0020u
+
+#define HNS3_ANAR_10HALF          0x0020u
+#define HNS3_ANAR_10FULL          0x0040u
+#define HNS3_ANAR_100HALF         0x0080u
+#define HNS3_ANAR_100FULL         0x0100u
+#define HNS3_ANAR_PAUSE_CAP       0x0400u
+#define HNS3_ANAR_PAUSE_ASYM      0x0800u
+
+#define HNS3_GBCR_1000HALF        0x0100u
+#define HNS3_GBCR_1000FULL        0x0200u
+#define HNS3_GBSR_1000HALF        0x0400u
+#define HNS3_GBSR_1000FULL        0x0800u
+
+typedef struct hns3_phy_link {
+    hns3_bool_t link_up;
+    uint32_t speed_mbps;
+    hns3_bool_t full_duplex;
+    hns3_bool_t tx_pause;
+    hns3_bool_t rx_pause;
+} hns3_phy_link_t;
+
+static inline uint8_t hns3_mdio_ctrl_byte(hns3_bool_t is_read) {
+    return is_read ? HNS3_MDIO_CTRL_READ : HNS3_MDIO_CTRL_WRITE;
+}
+
+static inline hns3_bool_t hns3_phy_id_valid(uint16_t id1, uint16_t id2) {
+    if (id1 == 0xFFFFu && id2 == 0xFFFFu) {
+        return HNS3_FALSE;
+    }
+    if (id1 == 0u && id2 == 0u) {
+        return HNS3_FALSE;
+    }
+    return HNS3_TRUE;
+}
+
+static inline void hns3_phy_resolve_link(
+    uint16_t bmcr,
+    uint16_t bmsr,
+    uint16_t anar,
+    uint16_t anlpar,
+    uint16_t gbcr,
+    uint16_t gbsr,
+    hns3_phy_link_t *out
+) {
+    if (out == NULL) {
+        return;
+    }
+
+    HNS3_MEMZERO(out, sizeof(*out));
+
+    if ((bmsr & HNS3_BMSR_LSTATUS) == 0u) {
+        return;
+    }
+
+    if ((bmcr & HNS3_BMCR_ANENABLE) != 0u) {
+        if ((bmsr & HNS3_BMSR_ANEGCOMPLETE) == 0u) {
+            return;
+        }
+        out->link_up = HNS3_TRUE;
+        if ((gbcr & HNS3_GBCR_1000FULL) != 0u && (gbsr & HNS3_GBSR_1000FULL) != 0u) {
+            out->speed_mbps = 1000u;
+            out->full_duplex = HNS3_TRUE;
+        } else if ((gbcr & HNS3_GBCR_1000HALF) != 0u && (gbsr & HNS3_GBSR_1000HALF) != 0u) {
+            out->speed_mbps = 1000u;
+            out->full_duplex = HNS3_FALSE;
+        } else {
+            uint16_t common = (uint16_t)(anar & anlpar);
+            if ((common & HNS3_ANAR_100FULL) != 0u) {
+                out->speed_mbps = 100u;
+                out->full_duplex = HNS3_TRUE;
+            } else if ((common & HNS3_ANAR_100HALF) != 0u) {
+                out->speed_mbps = 100u;
+                out->full_duplex = HNS3_FALSE;
+            } else if ((common & HNS3_ANAR_10FULL) != 0u) {
+                out->speed_mbps = 10u;
+                out->full_duplex = HNS3_TRUE;
+            } else if ((common & HNS3_ANAR_10HALF) != 0u) {
+                out->speed_mbps = 10u;
+                out->full_duplex = HNS3_FALSE;
+            } else {
+                out->speed_mbps = 10u;
+                out->full_duplex = HNS3_FALSE;
+            }
+        }
+
+        /* IEEE 802.3 Table 28B-3 pause resolution (full duplex only). */
+        if (out->full_duplex) {
+            hns3_bool_t l_p = ((anar & HNS3_ANAR_PAUSE_CAP) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+            hns3_bool_t l_a = ((anar & HNS3_ANAR_PAUSE_ASYM) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+            hns3_bool_t r_p = ((anlpar & HNS3_ANAR_PAUSE_CAP) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+            hns3_bool_t r_a = ((anlpar & HNS3_ANAR_PAUSE_ASYM) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+
+            if (l_p && r_p) {
+                out->tx_pause = HNS3_TRUE;
+                out->rx_pause = HNS3_TRUE;
+            } else if (l_a && r_a) {
+                if (l_p && !r_p) {
+                    out->rx_pause = HNS3_TRUE;
+                } else if (!l_p && r_p) {
+                    out->tx_pause = HNS3_TRUE;
+                }
+            }
+        }
+    } else {
+        out->link_up = HNS3_TRUE;
+        if ((bmcr & HNS3_BMCR_SPEED1000) != 0u && (bmcr & HNS3_BMCR_SPEED100) == 0u) {
+            out->speed_mbps = 1000u;
+        } else if ((bmcr & HNS3_BMCR_SPEED100) != 0u && (bmcr & HNS3_BMCR_SPEED1000) == 0u) {
+            out->speed_mbps = 100u;
+        } else {
+            out->speed_mbps = 10u;
+        }
+        out->full_duplex = ((bmcr & HNS3_BMCR_FULLDPLX) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    }
+}
+
+/* ---------- Stage 4: Misc Vector Reset Classification ---------- */
+
+#define HNS3_RESET_NONE   0u
+#define HNS3_RESET_CORE   1u
+#define HNS3_RESET_GLOBAL 2u
+#define HNS3_RESET_IMP    3u
+
+static inline uint32_t hns3_misc_reset_classify(uint32_t int_sts) {
+    if ((int_sts & (1u << 7)) != 0u) {
+        return HNS3_RESET_IMP;
+    }
+    if ((int_sts & (1u << 5)) != 0u) {
+        return HNS3_RESET_GLOBAL;
+    }
+    if ((int_sts & (1u << 6)) != 0u) {
+        return HNS3_RESET_CORE;
+    }
+    return HNS3_RESET_NONE;
+}
+
 #endif /* HNS3_PROTO_H */
