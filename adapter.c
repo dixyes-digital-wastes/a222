@@ -19,6 +19,7 @@ C_ASSERT(NetAdapterReceiveScalingProtocolTypeUdp == HNS3_RSS_PROTO_UDP);
 static EVT_NET_ADAPTER_SET_RECEIVE_FILTER EvtSetReceiveFilter;
 static EVT_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM EvtAdapterOffloadSetTxChecksum;
 static EVT_NET_ADAPTER_OFFLOAD_SET_RX_CHECKSUM EvtAdapterOffloadSetRxChecksum;
+static EVT_NET_ADAPTER_OFFLOAD_SET_GSO EvtAdapterOffloadSetGso;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_ENABLE EvtAdapterReceiveScalingEnable;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_DISABLE EvtAdapterReceiveScalingDisable;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_SET_HASH_SECRET_KEY EvtAdapterReceiveScalingSetHashSecretKey;
@@ -172,6 +173,25 @@ static VOID EvtAdapterOffloadSetRxChecksum(
         ipv4 ? 1u : 0u,
         tcp ? 1u : 0u,
         udp ? 1u : 0u
+    );
+}
+
+_Use_decl_annotations_
+static VOID EvtAdapterOffloadSetGso(
+    NETADAPTER netAdapter,
+    NETOFFLOAD offload
+) {
+    A222_ADAPTER *adapter = A222GetAdapterContext(netAdapter);
+    BOOLEAN lsoV4 = NetOffloadIsLsoIPv4Enabled(offload);
+    BOOLEAN lsoV6 = NetOffloadIsLsoIPv6Enabled(offload);
+
+    WriteBooleanNoFence(&adapter->TxGsoIPv4Enabled, lsoV4);
+    WriteBooleanNoFence(&adapter->TxGsoIPv6Enabled, lsoV6);
+
+    A222LogInfo(
+        "GSO offload updated: LSOv4=%u LSOv6=%u\n",
+        lsoV4 ? 1u : 0u,
+        lsoV6 ? 1u : 0u
     );
 }
 
@@ -490,6 +510,24 @@ NTSTATUS AdapterStart(
             EvtAdapterOffloadSetRxChecksum
         );
         NetAdapterOffloadSetRxChecksumCapabilities(adapter->NetAdapter, &rxCsumCaps);
+
+        // setup GSO (LSOv2 TCPv4/TCPv6) offload capabilities
+        NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES gsoCaps;
+        NET_ADAPTER_OFFLOAD_GSO_CAPABILITIES_INIT(
+            &gsoCaps,
+            NetAdapterOffloadLayer3FlagIPv4NoOptions |
+                NetAdapterOffloadLayer3FlagIPv4WithOptions |
+                NetAdapterOffloadLayer3FlagIPv6NoExtensions |
+                NetAdapterOffloadLayer3FlagIPv6WithExtensions,
+            NetAdapterOffloadLayer4FlagTcpNoOptions |
+                NetAdapterOffloadLayer4FlagTcpWithOptions,
+            A222_MAX_GSO_OFFLOAD_SIZE,
+            2u,
+            EvtAdapterOffloadSetGso
+        );
+        // HNS3 v2 TSO header limit is 480B (L2+L3+L4); max TCP header is 60B -> L2+L3 <= 420B.
+        gsoCaps.Layer4HeaderOffsetLimit = 420u;
+        NetAdapterOffloadSetGsoCapabilities(adapter->NetAdapter, &gsoCaps);
     }
 
     // setup RSS capabilities when multiple queues are active
@@ -529,7 +567,7 @@ NTSTATUS AdapterStart(
             1);
 
         txCapabilities.FragmentRingNumberOfElementsHint = 1024;
-        txCapabilities.MaximumNumberOfFragments = A222_MAX_NON_TSO_BD_NUM - 1;
+        txCapabilities.MaximumNumberOfFragments = A222_MAX_TSO_BD_NUM;
 
         NET_ADAPTER_DMA_CAPABILITIES rxDmaCapabilities;
         NET_ADAPTER_DMA_CAPABILITIES_INIT(&rxDmaCapabilities, adapter->DmaEnabler);

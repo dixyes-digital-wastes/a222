@@ -13,6 +13,9 @@
 #define A222_MIN_TQP_DESC_NUM      72u
 #define A222_MAX_RX_DESC_NUM       1024u
 #define A222_TX_PAD_BUF_SIZE       64u
+#define A222_TX_BOUNCE_SLOTS       4u
+#define A222_TX_BOUNCE_BUF_SIZE    65536u
+#define A222_TX_NO_BOUNCE_SLOT     0xFFu
 #define A222_QUEUE_POOL_TAG        'Q22A'
 
 C_ASSERT(NetPacketRxChecksumEvaluationNotChecked == HNS3_CSUM_EVAL_NOT_CHECKED);
@@ -34,9 +37,16 @@ struct _A222_TX_QUEUE
     NET_EXTENSION LogicalAddressExt;
     NET_EXTENSION ChecksumExt;
     NET_EXTENSION VirtualAddressExt;
+    NET_EXTENSION GsoExt;
 
     WDFCOMMONBUFFER PadBuffer;
     PHYSICAL_ADDRESS PadBufferPa;
+
+    WDFCOMMONBUFFER BounceBuffers[A222_TX_BOUNCE_SLOTS];
+    PUCHAR BounceVa[A222_TX_BOUNCE_SLOTS];
+    PHYSICAL_ADDRESS BouncePa[A222_TX_BOUNCE_SLOTS];
+    UCHAR *PacketBounceSlot;
+    ULONG BounceInUseMask;
 
     USHORT *PacketBdCounts;
     ULONG PacketRingSize;
@@ -521,6 +531,14 @@ NTSTATUS A222CreateTxQueue(
     );
     NetTxQueueGetExtension(queue, &extQuery, &tx->VirtualAddressExt);
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_GSO_NAME,
+        NET_PACKET_EXTENSION_GSO_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetTxQueueGetExtension(queue, &extQuery, &tx->GsoExt);
+
     const NET_RING *pr = NetRingCollectionGetPacketRing(tx->Rings);
     tx->PacketRingSize = pr->NumberOfElements;
 
@@ -544,6 +562,23 @@ NTSTATUS A222CreateTxQueue(
     }
     RtlZeroMemory(tx->PacketBdCounts, bdCountBytes);
 
+    WDFMEMORY bounceSlotMem = NULL;
+    SIZE_T bounceSlotBytes = (SIZE_T)tx->PacketRingSize * sizeof(UCHAR);
+    status = WdfMemoryCreate(
+        &memAttr,
+        NonPagedPoolNx,
+        A222_QUEUE_POOL_TAG,
+        bounceSlotBytes,
+        &bounceSlotMem,
+        (PVOID *)&tx->PacketBounceSlot
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("WdfMemoryCreate for TxPacketBounceSlot failed: 0x%08lx\n", status);
+        goto out;
+    }
+    RtlFillMemory(tx->PacketBounceSlot, bounceSlotBytes, A222_TX_NO_BOUNCE_SLOT);
+    tx->BounceInUseMask = 0u;
+
     // WDFCOMMONBUFFER parent is implicitly adapter->DmaEnabler (ParentObject must be NULL).
     status = WdfCommonBufferCreate(
         adapter->DmaEnabler,
@@ -560,6 +595,25 @@ NTSTATUS A222CreateTxQueue(
     RtlZeroMemory(padVa, A222_TX_PAD_BUF_SIZE);
     tx->PadBufferPa = WdfCommonBufferGetAlignedLogicalAddress(tx->PadBuffer);
 
+    for (ULONG s = 0u; s < A222_TX_BOUNCE_SLOTS; s++) {
+        status = WdfCommonBufferCreate(
+            adapter->DmaEnabler,
+            A222_TX_BOUNCE_BUF_SIZE,
+            WDF_NO_OBJECT_ATTRIBUTES,
+            &tx->BounceBuffers[s]
+        );
+        if (!NT_SUCCESS(status)) {
+            A222LogError(
+                "WdfCommonBufferCreate for TX bounce slot %lu failed: 0x%08lx\n",
+                s,
+                status
+            );
+            goto out;
+        }
+        tx->BounceVa[s] = (PUCHAR)WdfCommonBufferGetAlignedVirtualAddress(tx->BounceBuffers[s]);
+        tx->BouncePa[s] = WdfCommonBufferGetAlignedLogicalAddress(tx->BounceBuffers[s]);
+    }
+
     {
         KIRQL oldIrql;
         KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
@@ -568,14 +622,15 @@ NTSTATUS A222CreateTxQueue(
     }
 
     A222LogInfo(
-        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx csumExt=%u vaExt=%u\n",
+        "Created TX queue %u: descCount=%u pktRing=%lu fragRing=%u padPa=0x%016llx csumExt=%u vaExt=%u gsoExt=%u\n",
         tx->TqpId,
         tx->DescCount,
         tx->PacketRingSize,
         NetRingCollectionGetFragmentRing(tx->Rings)->NumberOfElements,
         (unsigned long long)tx->PadBufferPa.QuadPart,
         tx->ChecksumExt.Enabled ? 1u : 0u,
-        tx->VirtualAddressExt.Enabled ? 1u : 0u
+        tx->VirtualAddressExt.Enabled ? 1u : 0u,
+        tx->GsoExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -605,6 +660,8 @@ static VOID EvtTxQueueStart(
     tx->NextToUse = 0u;
     tx->NextToClean = 0u;
     RtlZeroMemory(tx->PacketBdCounts, (SIZE_T)tx->PacketRingSize * sizeof(USHORT));
+    RtlFillMemory(tx->PacketBounceSlot, (SIZE_T)tx->PacketRingSize * sizeof(UCHAR), A222_TX_NO_BOUNCE_SLOT);
+    tx->BounceInUseMask = 0u;
     InterlockedExchange(&tx->NotificationArmed, 0);
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
@@ -686,6 +743,11 @@ static VOID EvtTxQueueAdvance(
 
             tx->NextToClean = bdIdx;
             tx->PacketBdCounts[pr->BeginIndex] = 0u;
+            UCHAR bounceSlot = tx->PacketBounceSlot[pr->BeginIndex];
+            if (bounceSlot < A222_TX_BOUNCE_SLOTS) {
+                tx->BounceInUseMask &= ~(1u << bounceSlot);
+                tx->PacketBounceSlot[pr->BeginIndex] = A222_TX_NO_BOUNCE_SLOT;
+            }
 
             NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
             if (!pkt->Ignore && pkt->FragmentCount > 0u) {
@@ -702,6 +764,7 @@ static VOID EvtTxQueueAdvance(
 
         if (pkt->Ignore || pkt->FragmentCount == 0u) {
             tx->PacketBdCounts[pr->NextIndex] = 0u;
+            tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
             if (!pkt->Ignore && pkt->FragmentCount > 0u) {
                 fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
             }
@@ -711,35 +774,299 @@ static VOID EvtTxQueueAdvance(
 
         ULONG totalLen = 0u;
         USHORT nonEmptyFrags = 0u;
+        BOOLEAN anyOversizeFrag = FALSE;
+        UINT32 fragLens[A222_MAX_TSO_BD_NUM];
         for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
             UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
             NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
             if (frag->ValidLength > 0u) {
-                totalLen += (ULONG)frag->ValidLength;
+                ULONG flen = (ULONG)frag->ValidLength;
+                if (flen > A222_MAX_BD_SIZE) {
+                    anyOversizeFrag = TRUE;
+                }
+                if (nonEmptyFrags < A222_MAX_TSO_BD_NUM) {
+                    fragLens[nonEmptyFrags] = flen;
+                }
+                totalLen += flen;
                 nonEmptyFrags++;
             }
         }
 
         if (totalLen == 0u || nonEmptyFrags == 0u) {
             tx->PacketBdCounts[pr->NextIndex] = 0u;
+            tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
             fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
             pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
             continue;
         }
 
+        ULONG gsoMss = 0u;
+        if (tx->GsoExt.Enabled && pkt->Layout.Layer4Type == NetPacketLayer4TypeTcp) {
+            const NET_PACKET_GSO *pktGso =
+                NetExtensionGetPacketGso(&tx->GsoExt, pr->NextIndex);
+            if (pktGso != NULL) {
+                gsoMss = pktGso->TCP.Mss;
+            }
+        }
+
+        if (gsoMss > 0u) {
+            // TSO (LSOv2 TCPv4/TCPv6) path.
+            UINT8 l3Type = HNS3_TXD_L3T_NONE;
+            if (NetPacketIsIpv4(pkt)) {
+                l3Type = HNS3_TXD_L3T_IPV4;
+            } else if (NetPacketIsIpv6(pkt)) {
+                l3Type = HNS3_TXD_L3T_IPV6;
+            }
+
+            USHORT l2Len = (USHORT)pkt->Layout.Layer2HeaderLength;
+            USHORT l3Len = (USHORT)pkt->Layout.Layer3HeaderLength;
+            USHORT l4Len = (USHORT)pkt->Layout.Layer4HeaderLength;
+            if (l4Len == 0u && tx->VirtualAddressExt.Enabled) {
+                UCHAR tcpOffByte = 0u;
+                ULONG l4Off = (ULONG)l2Len + (ULONG)l3Len;
+                if (A222ReadPacketBytes(
+                        fr,
+                        pkt->FragmentIndex,
+                        pkt->FragmentCount,
+                        &tx->VirtualAddressExt,
+                        l4Off + 12u,
+                        &tcpOffByte,
+                        1u)) {
+                    USHORT doffBytes = (USHORT)(((tcpOffByte >> 4) & 0x0Fu) << 2);
+                    if (doffBytes >= 20u) {
+                        l4Len = doffBytes;
+                    }
+                }
+            }
+
+            UINT32 typeCsVlanTsoLen = 0u;
+            UINT32 paylenField = 0u;
+            USHORT mssField = 0u;
+            if (!hns3_tx_tso_encode(
+                    l3Type,
+                    l2Len,
+                    l3Len,
+                    l4Len,
+                    totalLen,
+                    gsoMss,
+                    &typeCsVlanTsoLen,
+                    &paylenField,
+                    &mssField)) {
+                A222LogError(
+                    "TX queue %u: invalid TSO packet (l3Type=%u l2=%u l3=%u l4=%u total=%lu mss=%lu)\n",
+                    tx->TqpId,
+                    l3Type,
+                    l2Len,
+                    l3Len,
+                    l4Len,
+                    totalLen,
+                    gsoMss
+                );
+                tx->PacketBdCounts[pr->NextIndex] = 0u;
+                tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                continue;
+            }
+
+            ULONG hdrLen = (ULONG)l2Len + (ULONG)l3Len + (ULONG)l4Len;
+            BOOLEAN needLinearize = (
+                nonEmptyFrags > A222_MAX_TSO_BD_NUM ||
+                anyOversizeFrag ||
+                hns3_tso_needs_linearize(fragLens, nonEmptyFrags, hdrLen, gsoMss))
+                ? TRUE : FALSE;
+
+            if (needLinearize) {
+                if (totalLen > A222_MAX_BD_SIZE || !tx->VirtualAddressExt.Enabled) {
+                    A222LogError(
+                        "TX queue %u: cannot linearize TSO packet (totalLen=%lu vaExt=%u)\n",
+                        tx->TqpId,
+                        totalLen,
+                        tx->VirtualAddressExt.Enabled ? 1u : 0u
+                    );
+                    tx->PacketBdCounts[pr->NextIndex] = 0u;
+                    tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                    fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                    pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                    continue;
+                }
+
+                if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
+                    break;
+                }
+
+                UCHAR slot = A222_TX_NO_BOUNCE_SLOT;
+                for (UCHAR s = 0u; s < A222_TX_BOUNCE_SLOTS; s++) {
+                    if ((tx->BounceInUseMask & (1u << s)) == 0u) {
+                        slot = s;
+                        break;
+                    }
+                }
+                if (slot == A222_TX_NO_BOUNCE_SLOT) {
+                    break;
+                }
+
+                PUCHAR dst = tx->BounceVa[slot];
+                ULONG copied = 0u;
+                BOOLEAN copyOk = TRUE;
+                for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
+                    UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
+                    const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+                    if (frag->ValidLength == 0u) {
+                        continue;
+                    }
+                    const NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                        NetExtensionGetFragmentVirtualAddress(&tx->VirtualAddressExt, fIdx);
+                    if (fva == NULL || fva->VirtualAddress == NULL) {
+                        copyOk = FALSE;
+                        break;
+                    }
+                    RtlCopyMemory(
+                        dst + copied,
+                        (const UCHAR *)fva->VirtualAddress + frag->Offset,
+                        (SIZE_T)frag->ValidLength
+                    );
+                    copied += (ULONG)frag->ValidLength;
+                }
+                if (!copyOk || copied != totalLen) {
+                    A222LogError("TX queue %u: TSO bounce copy failed (%lu/%lu)\n", tx->TqpId, copied, totalLen);
+                    tx->PacketBdCounts[pr->NextIndex] = 0u;
+                    tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                    fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                    pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                    continue;
+                }
+
+                // HNS3 v2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
+                if (l3Type == HNS3_TXD_L3T_IPV4) {
+                    dst[(ULONG)l2Len + 10u] = 0u;
+                    dst[(ULONG)l2Len + 11u] = 0u;
+                }
+
+                A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
+                RtlZeroMemory(d, sizeof(*d));
+                d->addr = (UINT64)tx->BouncePa[slot].QuadPart;
+                d->tx.sendSize = (USHORT)totalLen;
+                d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
+                d->tx.paylenOL4Checksum = paylenField;
+                d->tx.mssHWChecksum = mssField;
+                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
+                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+
+                tx->BounceInUseMask |= (1u << slot);
+                tx->PacketBounceSlot[pr->NextIndex] = slot;
+                tx->PacketBdCounts[pr->NextIndex] = 1u;
+                submittedBds += 1u;
+            } else {
+                if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < nonEmptyFrags) {
+                    break;
+                }
+
+                // HNS3 v2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
+                // Windows LSOv2 normally provides 0 here and the uncomplemented pseudo-header
+                // sum (TCP length = 0) in tcph->check; only write if non-zero to avoid dirtying
+                // header cache lines unnecessarily.
+                if (l3Type == HNS3_TXD_L3T_IPV4) {
+                    UCHAR ipCsumBytes[2] = { 0u, 0u };
+                    BOOLEAN readOk = A222ReadPacketBytes(
+                        fr,
+                        pkt->FragmentIndex,
+                        pkt->FragmentCount,
+                        &tx->VirtualAddressExt,
+                        (ULONG)l2Len + 10u,
+                        ipCsumBytes,
+                        2u
+                    );
+                    if (!readOk || ipCsumBytes[0] != 0u || ipCsumBytes[1] != 0u) {
+                        if (!A222WritePacketU16(
+                                fr,
+                                pkt->FragmentIndex,
+                                pkt->FragmentCount,
+                                &tx->VirtualAddressExt,
+                                (ULONG)l2Len + 10u,
+                                0u)) {
+                            A222LogError("TX queue %u: failed to zero IPv4 checksum for TSO\n", tx->TqpId);
+                            tx->PacketBdCounts[pr->NextIndex] = 0u;
+                            tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                            fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                            pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                            continue;
+                        }
+                    }
+                }
+
+                USHORT written = 0u;
+                for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
+                    UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
+                    NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+                    if (frag->ValidLength == 0u) {
+                        continue;
+                    }
+
+                    NET_FRAGMENT_LOGICAL_ADDRESS *la =
+                        NetExtensionGetFragmentLogicalAddress(&tx->LogicalAddressExt, fIdx);
+                    A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
+                    RtlZeroMemory(d, sizeof(*d));
+                    d->addr = la->LogicalAddress + frag->Offset;
+                    d->tx.sendSize = (USHORT)frag->ValidLength;
+                    if (written == 0u) {
+                        d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
+                        d->tx.paylenOL4Checksum = paylenField;
+                        d->tx.mssHWChecksum = mssField;
+                    }
+                    written++;
+
+                    BOOLEAN isLast = (written == nonEmptyFrags) ? TRUE : FALSE;
+                    d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(isLast ? HNS3_TRUE : HNS3_FALSE);
+                    tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+                }
+
+                tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                tx->PacketBdCounts[pr->NextIndex] = nonEmptyFrags;
+                submittedBds += nonEmptyFrags;
+            }
+
+            fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+            pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+            continue;
+        }
+
+        // Non-TSO TX path.
         BOOLEAN needPad = (totalLen < A222_MIN_TX_LEN) ? TRUE : FALSE;
         USHORT neededBds = (USHORT)(nonEmptyFrags + (needPad ? 1u : 0u));
+        BOOLEAN nonTsoBounce = (neededBds > A222_MAX_NON_TSO_BD_NUM || anyOversizeFrag) ? TRUE : FALSE;
+        UCHAR bounceSlot = A222_TX_NO_BOUNCE_SLOT;
 
-        if (neededBds > A222_MAX_NON_TSO_BD_NUM) {
-            A222LogError("TX packet exceeds max non-TSO BD limit: neededBds=%u\n", neededBds);
-            tx->PacketBdCounts[pr->NextIndex] = 0u;
-            fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
-            pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
-            continue;
-        }
-
-        if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < neededBds) {
-            break;
+        if (nonTsoBounce) {
+            if (totalLen > A222_MAX_BD_SIZE || !tx->VirtualAddressExt.Enabled) {
+                A222LogError(
+                    "TX queue %u: cannot linearize non-TSO packet (neededBds=%u totalLen=%lu)\n",
+                    tx->TqpId,
+                    neededBds,
+                    totalLen
+                );
+                tx->PacketBdCounts[pr->NextIndex] = 0u;
+                tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
+                continue;
+            }
+            if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
+                break;
+            }
+            for (UCHAR s = 0u; s < A222_TX_BOUNCE_SLOTS; s++) {
+                if ((tx->BounceInUseMask & (1u << s)) == 0u) {
+                    bounceSlot = s;
+                    break;
+                }
+            }
+            if (bounceSlot == A222_TX_NO_BOUNCE_SLOT) {
+                break;
+            }
+        } else {
+            if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < neededBds) {
+                break;
+            }
         }
 
         // Compute TX checksum offload descriptor word for first BD (HNS3 v2).
@@ -869,42 +1196,96 @@ static VOID EvtTxQueueAdvance(
             }
         }
 
-        USHORT written = 0u;
-        for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
-            UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
-            NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
-            if (frag->ValidLength == 0u) {
+        if (nonTsoBounce) {
+            PUCHAR dst = tx->BounceVa[bounceSlot];
+            ULONG copied = 0u;
+            BOOLEAN copyOk = TRUE;
+            for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
+                UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
+                const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+                if (frag->ValidLength == 0u) {
+                    continue;
+                }
+                const NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                    NetExtensionGetFragmentVirtualAddress(&tx->VirtualAddressExt, fIdx);
+                if (fva == NULL || fva->VirtualAddress == NULL) {
+                    copyOk = FALSE;
+                    break;
+                }
+                RtlCopyMemory(
+                    dst + copied,
+                    (const UCHAR *)fva->VirtualAddress + frag->Offset,
+                    (SIZE_T)frag->ValidLength
+                );
+                copied += (ULONG)frag->ValidLength;
+            }
+            if (!copyOk || copied != totalLen) {
+                A222LogError("TX queue %u: non-TSO bounce copy failed (%lu/%lu)\n", tx->TqpId, copied, totalLen);
+                tx->PacketBdCounts[pr->NextIndex] = 0u;
+                tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+                fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
+                pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
                 continue;
             }
 
-            NET_FRAGMENT_LOGICAL_ADDRESS *la =
-                NetExtensionGetFragmentLogicalAddress(&tx->LogicalAddressExt, fIdx);
-            A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
-            RtlZeroMemory(d, sizeof(*d));
-            d->addr = la->LogicalAddress + frag->Offset;
-            d->tx.sendSize = (USHORT)frag->ValidLength;
-            if (written == 0u) {
-                d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
-                d->tx.paylenOL4Checksum = needPad ? A222_MIN_TX_LEN : totalLen;
+            ULONG sendLen = totalLen;
+            if (needPad) {
+                RtlZeroMemory(dst + totalLen, (SIZE_T)(A222_MIN_TX_LEN - totalLen));
+                sendLen = A222_MIN_TX_LEN;
             }
-            written++;
 
-            BOOLEAN isLast = (!needPad && (written == nonEmptyFrags)) ? TRUE : FALSE;
-            d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(isLast ? HNS3_TRUE : HNS3_FALSE);
-            tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
-        }
-
-        if (needPad) {
             A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
             RtlZeroMemory(d, sizeof(*d));
-            d->addr = (UINT64)tx->PadBufferPa.QuadPart;
-            d->tx.sendSize = (USHORT)(A222_MIN_TX_LEN - totalLen);
+            d->addr = (UINT64)tx->BouncePa[bounceSlot].QuadPart;
+            d->tx.sendSize = (USHORT)sendLen;
+            d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
+            d->tx.paylenOL4Checksum = sendLen;
             d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
             tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
-        }
 
-        tx->PacketBdCounts[pr->NextIndex] = neededBds;
-        submittedBds += neededBds;
+            tx->BounceInUseMask |= (1u << bounceSlot);
+            tx->PacketBounceSlot[pr->NextIndex] = bounceSlot;
+            tx->PacketBdCounts[pr->NextIndex] = 1u;
+            submittedBds += 1u;
+        } else {
+            USHORT written = 0u;
+            for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
+                UINT32 fIdx = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)k);
+                NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+                if (frag->ValidLength == 0u) {
+                    continue;
+                }
+
+                NET_FRAGMENT_LOGICAL_ADDRESS *la =
+                    NetExtensionGetFragmentLogicalAddress(&tx->LogicalAddressExt, fIdx);
+                A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
+                RtlZeroMemory(d, sizeof(*d));
+                d->addr = la->LogicalAddress + frag->Offset;
+                d->tx.sendSize = (USHORT)frag->ValidLength;
+                if (written == 0u) {
+                    d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
+                    d->tx.paylenOL4Checksum = needPad ? A222_MIN_TX_LEN : totalLen;
+                }
+                written++;
+
+                BOOLEAN isLast = (!needPad && (written == nonEmptyFrags)) ? TRUE : FALSE;
+                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(isLast ? HNS3_TRUE : HNS3_FALSE);
+                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+            }
+
+            if (needPad) {
+                A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
+                RtlZeroMemory(d, sizeof(*d));
+                d->addr = (UINT64)tx->PadBufferPa.QuadPart;
+                d->tx.sendSize = (USHORT)(A222_MIN_TX_LEN - totalLen);
+                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
+                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+            }
+
+            tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
+            tx->PacketBdCounts[pr->NextIndex] = neededBds;
+            submittedBds += neededBds;
+        }
 
         fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
         pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
@@ -994,6 +1375,10 @@ static VOID EvtTxQueueCancel(
     fr->NextIndex = fr->EndIndex;
 
     tx->NextToClean = tx->NextToUse;
+    tx->BounceInUseMask = 0u;
+    if (tx->PacketBounceSlot != NULL) {
+        RtlFillMemory(tx->PacketBounceSlot, (SIZE_T)tx->PacketRingSize * sizeof(UCHAR), A222_TX_NO_BOUNCE_SLOT);
+    }
 }
 
 _Use_decl_annotations_
@@ -1047,6 +1432,10 @@ static VOID EvtTxQueueStop(
 
     tx->NextToUse = 0u;
     tx->NextToClean = 0u;
+    tx->BounceInUseMask = 0u;
+    if (tx->PacketBounceSlot != NULL) {
+        RtlFillMemory(tx->PacketBounceSlot, (SIZE_T)tx->PacketRingSize * sizeof(UCHAR), A222_TX_NO_BOUNCE_SLOT);
+    }
 
     if (tx->Started) {
         tx->Started = FALSE;
@@ -1095,9 +1484,20 @@ static VOID EvtTxQueueCleanup(
         KeReleaseSpinLock(&tx->Adapter->RingStateLock, oldIrql);
     }
 
-    if (tx->PadBuffer != NULL && KeGetCurrentIrql() == PASSIVE_LEVEL) {
-        WdfObjectDelete(tx->PadBuffer);
-        tx->PadBuffer = NULL;
+    if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+        tx->Adapter != NULL &&
+        ReadPointerNoFence((PVOID volatile *)&tx->Adapter->DmaEnabler) != NULL) {
+        if (tx->PadBuffer != NULL) {
+            WdfObjectDelete(tx->PadBuffer);
+            tx->PadBuffer = NULL;
+        }
+        for (ULONG s = 0u; s < A222_TX_BOUNCE_SLOTS; s++) {
+            if (tx->BounceBuffers[s] != NULL) {
+                WdfObjectDelete(tx->BounceBuffers[s]);
+                tx->BounceBuffers[s] = NULL;
+                tx->BounceVa[s] = NULL;
+            }
+        }
     }
 }
 
