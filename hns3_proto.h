@@ -1325,4 +1325,212 @@ static inline uint32_t hns3_misc_reset_classify(uint32_t int_sts) {
     return HNS3_RESET_NONE;
 }
 
+/* ---------- Stage 5: IEEE 802.1Q VLAN / Priority Tagging helpers (HNS3 v2) ---------- */
+
+#define HNS3_TXD_VLAN_BIT            (1u << 6)
+#define HNS3_TXD_OVLAN_BIT           (1u << 2)
+
+#define HNS3_RXD_STRP_TAGP_SHIFT     13u
+#define HNS3_RXD_STRP_TAGP_MASK      0x03u
+#define HNS3_RXD_STRP_NONE           0u
+#define HNS3_RXD_STRP_OUTER          1u
+#define HNS3_RXD_STRP_INNER          2u
+#define HNS3_RXD_STRP_BOTH           3u
+
+#define HNS3_VLAN_VID_MASK           0x0FFFu
+#define HNS3_VLAN_PCP_SHIFT          13u
+#define HNS3_VLAN_PCP_MASK           0x07u
+#define HNS3_VLAN_DEI_BIT            (1u << 12)
+#define HNS3_VLAN_MAX_VALID_VID      4094u
+
+/* Match NET_PACKET_TX_IEEE8021Q_ACTION_FLAGS (verified via C_ASSERT in queue.c). */
+#define HNS3_TX_VLAN_FLAG_PRIORITY   0x01u
+#define HNS3_TX_VLAN_FLAG_VLAN       0x02u
+
+#define HNS3_VPORT_TX_CFG_DEF        0xE3u
+#define HNS3_VPORT_RX_STRIP_TAG2     0x02u
+#define HNS3_VLAN_FILTER_TYPE_VF     0u
+#define HNS3_VLAN_FILTER_TYPE_PORT   1u
+#define HNS3_VLAN_FILTER_FE_INGRESS  0x05u
+#define HNS3_VLAN_FILTER_FE_EGRESS   0x0Au
+
+static inline uint16_t hns3_vlan_tci_encode(
+    uint8_t pcp,
+    uint8_t dei,
+    uint16_t vid
+) {
+    return (uint16_t)((((uint16_t)(pcp & HNS3_VLAN_PCP_MASK)) << HNS3_VLAN_PCP_SHIFT) |
+                      (((uint16_t)(dei & 1u)) << 12) |
+                      (vid & HNS3_VLAN_VID_MASK));
+}
+
+/* TX VLAN resolution result codes */
+#define HNS3_TX_VLAN_NONE    0u /* transmit untagged */
+#define HNS3_TX_VLAN_INSERT  1u /* insert *out_tci via HW descriptor */
+#define HNS3_TX_VLAN_DROP    2u /* invalid/reserved VID (e.g. 4095): drop packet */
+
+/* Encode host little-endian 802.1Q TCI for HNS3 v2 TX descriptor (tx.vlanTag / outerVLANTag).
+ * Supports both per-packet NetAdapterCx IEEE 802.1Q offload (static_vid == 0) and
+ * static adapter VlanID mode (static_vid in 1..4094). */
+static inline uint32_t hns3_tx_vlan_resolve(
+    uint8_t tx_tagging,
+    uint8_t pcp,
+    uint16_t vid,
+    hns3_bool_t prio_en,
+    hns3_bool_t vlan_en,
+    uint16_t static_vid,
+    uint16_t *out_tci
+) {
+    hns3_bool_t want_prio;
+    hns3_bool_t want_pkt_vlan;
+    hns3_bool_t want_static_vlan;
+    uint8_t eff_pcp;
+    uint16_t eff_vid;
+
+    if (out_tci == NULL) {
+        return HNS3_TX_VLAN_DROP;
+    }
+
+    *out_tci = 0u;
+    want_prio = (((tx_tagging & HNS3_TX_VLAN_FLAG_PRIORITY) != 0u) && prio_en)
+                    ? HNS3_TRUE : HNS3_FALSE;
+    want_pkt_vlan = (((tx_tagging & HNS3_TX_VLAN_FLAG_VLAN) != 0u) && vlan_en)
+                        ? HNS3_TRUE : HNS3_FALSE;
+    want_static_vlan = (!want_pkt_vlan && vlan_en &&
+                        static_vid > 0u && static_vid <= HNS3_VLAN_MAX_VALID_VID)
+                           ? HNS3_TRUE : HNS3_FALSE;
+
+    /* IEEE 802.1Q reserves VID 0xFFF (4095); drop instead of leaking untagged. */
+    if (want_pkt_vlan && vid > HNS3_VLAN_MAX_VALID_VID) {
+        return HNS3_TX_VLAN_DROP;
+    }
+
+    if (!want_prio && !want_pkt_vlan && !want_static_vlan) {
+        return HNS3_TX_VLAN_NONE;
+    }
+
+    eff_pcp = want_prio ? (uint8_t)(pcp & HNS3_VLAN_PCP_MASK) : 0u;
+    if (want_pkt_vlan) {
+        eff_vid = (uint16_t)(vid & HNS3_VLAN_VID_MASK);
+    } else if (want_static_vlan) {
+        eff_vid = (uint16_t)(static_vid & HNS3_VLAN_VID_MASK);
+    } else {
+        eff_vid = 0u;
+    }
+
+    *out_tci = hns3_vlan_tci_encode(eff_pcp, 0u, eff_vid);
+    return HNS3_TX_VLAN_INSERT;
+}
+
+/* Decide whether an RX frame should be accepted and what PCP/VID to report to OS.
+ * Prevents cross-VLAN leakage in priority-only mode (*PriorityVLANTag == 1) and
+ * enforces static adapter VlanID filtering when static_vid in 1..4094. */
+static inline hns3_bool_t hns3_rx_vlan_filter(
+    hns3_bool_t rx_has_vlan,
+    uint8_t rx_pcp,
+    uint16_t rx_vid,
+    hns3_bool_t prio_en,
+    hns3_bool_t vlan_en,
+    uint16_t static_vid,
+    hns3_bool_t promisc_uc,
+    uint8_t *out_pcp,
+    uint16_t *out_vid
+) {
+    if (out_pcp == NULL || out_vid == NULL) {
+        return HNS3_FALSE;
+    }
+
+    *out_pcp = 0u;
+    *out_vid = 0u;
+
+    /* Priority-only mode (*PriorityVLANTag == 1): drop foreign non-zero VLANs so HW
+     * stripping does not silently leak them into native/untagged traffic. */
+    if (rx_has_vlan && !vlan_en && rx_vid != 0u) {
+        return HNS3_FALSE;
+    }
+
+    /* Static adapter VlanID mode (1..4094): accept only matching VID (unless UC promisc),
+     * and clear reported VID to 0 for matching frames so bare host TCP/IP accepts them. */
+    if (vlan_en && static_vid > 0u && static_vid <= HNS3_VLAN_MAX_VALID_VID) {
+        if (!rx_has_vlan || rx_vid != static_vid) {
+            if (!promisc_uc) {
+                return HNS3_FALSE;
+            }
+            if (rx_has_vlan) {
+                *out_pcp = prio_en ? (uint8_t)(rx_pcp & HNS3_VLAN_PCP_MASK) : 0u;
+                *out_vid = (uint16_t)(rx_vid & HNS3_VLAN_VID_MASK);
+            }
+            return HNS3_TRUE;
+        }
+        *out_pcp = prio_en ? (uint8_t)(rx_pcp & HNS3_VLAN_PCP_MASK) : 0u;
+        *out_vid = 0u;
+        return HNS3_TRUE;
+    }
+
+    if (rx_has_vlan) {
+        *out_pcp = prio_en ? (uint8_t)(rx_pcp & HNS3_VLAN_PCP_MASK) : 0u;
+        *out_vid = vlan_en ? (uint16_t)(rx_vid & HNS3_VLAN_VID_MASK) : 0u;
+    }
+    return HNS3_TRUE;
+}
+
+/* Decode HW-stripped 802.1Q tag from HNS3 v2 (rev 0x21) RX descriptor.
+ * Mirrors Linux hns3_parse_vlan_tag: gates on STRP_TAGP bits [14:13] of l234_info
+ * so priority-only frames (VID=0, PCP!=0) are decoded accurately. */
+static inline hns3_bool_t hns3_rx_vlan_decode(
+    uint32_t l234_info,
+    uint16_t rx_vlan_tag,
+    uint32_t ol_info,
+    uint8_t *out_pcp,
+    uint16_t *out_vid
+) {
+    uint32_t strp_tagp;
+    uint16_t tci;
+
+    if (out_pcp == NULL || out_vid == NULL) {
+        return HNS3_FALSE;
+    }
+
+    *out_pcp = 0u;
+    *out_vid = 0u;
+
+    strp_tagp = (l234_info >> HNS3_RXD_STRP_TAGP_SHIFT) & HNS3_RXD_STRP_TAGP_MASK;
+    switch (strp_tagp) {
+    case HNS3_RXD_STRP_OUTER:
+    case HNS3_RXD_STRP_BOTH:
+        /* ot_vlan_tag occupies the upper 16 bits of ol_info (host LE). */
+        tci = (uint16_t)((ol_info >> 16) & 0xFFFFu);
+        break;
+    case HNS3_RXD_STRP_INNER:
+        tci = rx_vlan_tag;
+        break;
+    default:
+        return HNS3_FALSE;
+    }
+
+    *out_pcp = (uint8_t)((tci >> HNS3_VLAN_PCP_SHIFT) & HNS3_VLAN_PCP_MASK);
+    *out_vid = (uint16_t)(tci & HNS3_VLAN_VID_MASK);
+    return HNS3_TRUE;
+}
+
+/* Compute 0x1101 (VLAN_FILTER_PF_CFG) offset, byte index, and bit mask for a VID. */
+static inline hns3_bool_t hns3_vlan_pf_filter_pos(
+    uint16_t vid,
+    uint8_t *out_offset,
+    uint8_t *out_byte_idx,
+    uint8_t *out_bit_mask
+) {
+    uint16_t rem;
+
+    if (vid >= 4096u || out_offset == NULL || out_byte_idx == NULL || out_bit_mask == NULL) {
+        return HNS3_FALSE;
+    }
+
+    *out_offset = (uint8_t)(vid / 160u);
+    rem = (uint16_t)(vid % 160u);
+    *out_byte_idx = (uint8_t)(rem / 8u);
+    *out_bit_mask = (uint8_t)(1u << (rem % 8u));
+    return HNS3_TRUE;
+}
+
 #endif /* HNS3_PROTO_H */

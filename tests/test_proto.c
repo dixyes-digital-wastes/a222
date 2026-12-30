@@ -1260,6 +1260,133 @@ static void test_misc_reset_classify(void) {
     ASSERT_EQ(hns3_misc_reset_classify((1u << 7) | (1u << 5) | (1u << 6)), HNS3_RESET_IMP);
 }
 
+static void test_vlan_8021q_helpers(void) {
+    uint16_t tci = 0u;
+    uint8_t pcp = 0u;
+    uint16_t vid = 0u;
+
+    /* TCI bit layout (host LE): PCP[15:13] | DEI[12] | VID[11:0] */
+    ASSERT_EQ(hns3_vlan_tci_encode(5u, 0u, 100u), (uint16_t)((5u << 13) | 100u));
+    ASSERT_EQ(hns3_vlan_tci_encode(7u, 1u, 4094u), (uint16_t)((7u << 13) | (1u << 12) | 4094u));
+
+    /* TX VLAN + Priority enabled (trunk mode, static_vid = 0) */
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_PRIORITY | HNS3_TX_VLAN_FLAG_VLAN,
+                                   3u, 100u, HNS3_TRUE, HNS3_TRUE, 0u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, (uint16_t)((3u << 13) | 100u));
+
+    /* TX VLAN only (Priority disabled -> PCP forced 0) */
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_PRIORITY | HNS3_TX_VLAN_FLAG_VLAN,
+                                   6u, 200u, HNS3_FALSE, HNS3_TRUE, 0u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, 200u);
+
+    /* TX Priority-only 802.1p (VID=0, PCP=4) */
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_PRIORITY,
+                                   4u, 999u, HNS3_TRUE, HNS3_TRUE, 0u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, (uint16_t)(4u << 13));
+
+    /* TX Priority-only with PCP=0 still inserts 0x0000 tag when flag set */
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_PRIORITY,
+                                   0u, 0u, HNS3_TRUE, HNS3_FALSE, 0u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, 0u);
+
+    /* TX untagged when flags=0 or VLAN disabled; reserved VID=4095 MUST DROP */
+    ASSERT_EQ(hns3_tx_vlan_resolve(0u, 3u, 100u, HNS3_TRUE, HNS3_TRUE, 0u, &tci),
+              HNS3_TX_VLAN_NONE);
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_VLAN, 3u, 100u, HNS3_TRUE, HNS3_FALSE, 0u, &tci),
+              HNS3_TX_VLAN_NONE);
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_VLAN, 0u, 4095u, HNS3_TRUE, HNS3_TRUE, 0u, &tci),
+              HNS3_TX_VLAN_DROP);
+
+    /* TX Static VlanID mode (1..4094): stamps static_vid even when TxTagging == 0,
+     * combines PCP when PriorityRequired is set, and honors per-packet VLAN override */
+    ASSERT_EQ(hns3_tx_vlan_resolve(0u, 0u, 0u, HNS3_TRUE, HNS3_TRUE, 100u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, 100u);
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_PRIORITY, 5u, 0u, HNS3_TRUE, HNS3_TRUE, 100u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, (uint16_t)((5u << 13) | 100u));
+    ASSERT_EQ(hns3_tx_vlan_resolve(HNS3_TX_VLAN_FLAG_VLAN, 0u, 200u, HNS3_TRUE, HNS3_TRUE, 100u, &tci),
+              HNS3_TX_VLAN_INSERT);
+    ASSERT_EQ(tci, 200u);
+    ASSERT_EQ(hns3_tx_vlan_resolve(0u, 0u, 0u, HNS3_TRUE, HNS3_FALSE, 100u, &tci),
+              HNS3_TX_VLAN_NONE);
+
+    /* RX VLAN filter: Priority-only mode (*PriorityVLANTag=1) drops foreign VID!=0,
+     * accepts untagged and true 802.1p (VID=0, PCP!=0) */
+    uint8_t out_pcp = 0u;
+    uint16_t out_vid = 0u;
+    ASSERT_TRUE(!hns3_rx_vlan_filter(HNS3_TRUE, 3u, 100u, HNS3_TRUE, HNS3_FALSE, 0u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_TRUE(hns3_rx_vlan_filter(HNS3_TRUE, 3u, 0u, HNS3_TRUE, HNS3_FALSE, 0u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_EQ(out_pcp, 3u); ASSERT_EQ(out_vid, 0u);
+    ASSERT_TRUE(hns3_rx_vlan_filter(HNS3_FALSE, 0u, 0u, HNS3_TRUE, HNS3_FALSE, 0u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_EQ(out_pcp, 0u); ASSERT_EQ(out_vid, 0u);
+
+    /* RX VLAN filter: Trunk mode (static_vid=0, vlan_en=1) passes all VIDs intact */
+    ASSERT_TRUE(hns3_rx_vlan_filter(HNS3_TRUE, 4u, 300u, HNS3_TRUE, HNS3_TRUE, 0u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_EQ(out_pcp, 4u); ASSERT_EQ(out_vid, 300u);
+
+    /* RX VLAN filter: Static VlanID=100 drops untagged & wrong VID, clears VID->0 for VID=100 */
+    ASSERT_TRUE(!hns3_rx_vlan_filter(HNS3_FALSE, 0u, 0u, HNS3_TRUE, HNS3_TRUE, 100u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_TRUE(!hns3_rx_vlan_filter(HNS3_TRUE, 2u, 200u, HNS3_TRUE, HNS3_TRUE, 100u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_TRUE(hns3_rx_vlan_filter(HNS3_TRUE, 5u, 100u, HNS3_TRUE, HNS3_TRUE, 100u, HNS3_FALSE, &out_pcp, &out_vid));
+    ASSERT_EQ(out_pcp, 5u); ASSERT_EQ(out_vid, 0u);
+    /* Promiscuous capture in Static VlanID mode still passes foreign VID intact */
+    ASSERT_TRUE(hns3_rx_vlan_filter(HNS3_TRUE, 2u, 200u, HNS3_TRUE, HNS3_TRUE, 100u, HNS3_TRUE, &out_pcp, &out_vid));
+    ASSERT_EQ(out_pcp, 2u); ASSERT_EQ(out_vid, 200u);
+
+    /* RX decode: STRP_TAGP == 0 -> untagged */
+    ASSERT_TRUE(!hns3_rx_vlan_decode(0u, 0x2064u, 0x40C80000u, &pcp, &vid));
+    ASSERT_EQ(pcp, 0u);
+    ASSERT_EQ(vid, 0u);
+
+    /* RX decode: STRP_TAGP == 2 (INNER/single) -> reads rx_vlan_tag */
+    ASSERT_TRUE(hns3_rx_vlan_decode(HNS3_RXD_STRP_INNER << HNS3_RXD_STRP_TAGP_SHIFT,
+                                    hns3_vlan_tci_encode(5u, 0u, 100u),
+                                    0xFFFF0000u, &pcp, &vid));
+    ASSERT_EQ(pcp, 5u);
+    ASSERT_EQ(vid, 100u);
+
+    /* RX decode: STRP_TAGP == 1 (OUTER) -> reads upper 16 bits of ol_info */
+    ASSERT_TRUE(hns3_rx_vlan_decode(HNS3_RXD_STRP_OUTER << HNS3_RXD_STRP_TAGP_SHIFT,
+                                    0x1234u,
+                                    ((uint32_t)hns3_vlan_tci_encode(2u, 1u, 4094u) << 16) | 0x00AAu,
+                                    &pcp, &vid));
+    ASSERT_EQ(pcp, 2u);
+    ASSERT_EQ(vid, 4094u);
+
+    /* RX decode: STRP_TAGP == 3 (BOTH) -> reads outer tag from ol_info */
+    ASSERT_TRUE(hns3_rx_vlan_decode(HNS3_RXD_STRP_BOTH << HNS3_RXD_STRP_TAGP_SHIFT,
+                                    hns3_vlan_tci_encode(1u, 0u, 10u),
+                                    ((uint32_t)hns3_vlan_tci_encode(6u, 0u, 20u) << 16),
+                                    &pcp, &vid));
+    ASSERT_EQ(pcp, 6u);
+    ASSERT_EQ(vid, 20u);
+
+    /* RX decode: Priority-only frame (VID=0, PCP=3) MUST return HNS3_TRUE */
+    ASSERT_TRUE(hns3_rx_vlan_decode(HNS3_RXD_STRP_INNER << HNS3_RXD_STRP_TAGP_SHIFT,
+                                    hns3_vlan_tci_encode(3u, 0u, 0u),
+                                    0u, &pcp, &vid));
+    ASSERT_EQ(pcp, 3u);
+    ASSERT_EQ(vid, 0u);
+
+    /* PF VLAN filter bitmap position (0x1101) */
+    uint8_t off = 0u, bidx = 0u, mask = 0u;
+    ASSERT_TRUE(hns3_vlan_pf_filter_pos(0u, &off, &bidx, &mask));
+    ASSERT_EQ(off, 0u); ASSERT_EQ(bidx, 0u); ASSERT_EQ(mask, 0x01u);
+
+    ASSERT_TRUE(hns3_vlan_pf_filter_pos(160u, &off, &bidx, &mask));
+    ASSERT_EQ(off, 1u); ASSERT_EQ(bidx, 0u); ASSERT_EQ(mask, 0x01u);
+
+    ASSERT_TRUE(hns3_vlan_pf_filter_pos(4094u, &off, &bidx, &mask));
+    ASSERT_EQ(off, 25u); ASSERT_EQ(bidx, 11u); ASSERT_EQ(mask, (uint8_t)(1u << 6));
+
+    ASSERT_TRUE(!hns3_vlan_pf_filter_pos(4096u, &off, &bidx, &mask));
+}
+
 int main(void) {
     RUN_TEST(test_struct_layout);
     RUN_TEST(test_csq_next_index);
@@ -1292,6 +1419,7 @@ int main(void) {
     RUN_TEST(test_tso_sliding_window_linearize);
     RUN_TEST(test_mdio_phy_helpers);
     RUN_TEST(test_misc_reset_classify);
+    RUN_TEST(test_vlan_8021q_helpers);
 
     TEST_SUMMARY();
     return tf_tests_failed == 0 ? 0 : 1;
