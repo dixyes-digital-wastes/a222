@@ -1,69 +1,69 @@
-# A222
+# a222
 
-Unofficial Windows driver for PCI\VEN_19E5&DEV_A222
+华为鲲鹏 920（Hi1620 / HNS3 v2）网卡的非官方 Windows ARM64 驱动，基于 KMDF 1.33 + NetAdapterCx 2.3。
 
-## details
+## 支持的设备
 
-**没有文档，以下都是从linux驱动源码读出来的，不保真**
+- 系统：Windows 11 22H2+（Build >= 22621，NetAdapterCx 2.3）。22621 / 23H2 在鲲鹏 920 上不需要 `undefshim`；目前实测环境是 Windows 11 24H2（Build 26100，鲲鹏 920 启动 26100 需要配合 `undefshim`）。
+- 设备：目前只管 PF（主要是 HNS3 v2，PCI rev `0x21`），不管 VF。
 
-目前先只支持PF（Physical Function），VF（Virtual Function）暂且不考虑
+| Hardware ID | 说明 | 实机状态 |
+| --- | --- | --- |
+| `PCI\VEN_19E5&DEV_A220` | HNS3 Ge（1G 电口，无 DCB） | INF 已配，未实测 |
+| `PCI\VEN_19E5&DEV_A221` | HNS3 25Ge（常见 1G 电口 PHY 如 RTL8211F，无 DCB） | 已验证 |
+| `PCI\VEN_19E5&DEV_A222` | HNS3 25Ge RDMA（10G/25G 光口，支持 DCB） | 已验证（10G SFP+） |
+| `PCI\VEN_19E5&DEV_A223` | HNS3 25Ge RDMA MACSec | INF 已配，MACSec 未做 |
 
-### PCI BAR
+## Quick Start
 
-- BAR2: 配置寄存器空间，在Windows中是第2个memory resource
+没有 WHQL 签名，装之前先开测试签名（重启生效）：
 
-### CSQ/CRQ
-
-A222的大部分配置通过命令队列配置，命令队列分为CSQ（Command Send Queue）和CRQ（Command Receive Queue）。其中CRQ用于PF和VF之间的通信，因此暂且不使用
-
-#### 命令队列
-
-CSQ的配置基址在`BAR2IOBASE + 0x27000`，CRQ的配置基址在`BAR2IOBASE + 0x28018`:
-
-- +0x0: SQ队列基址低32位
-- +0x4: SQ队列基址高32位
-- +0x8: SQ队列深度，位1<<16表示开启队列，0-15位是队列深度（左移3就是队列元素数量）
-- +0x10: SQ队列头指针（指向下一个NIC要接受的命令描述符）
-- +0x14: SQ队列尾指针（指向NIC要接受的命令描述符结尾）
-
-命令队列的命令描述符长这样：
-
-```C
-typedef struct _A222CmdDesc
-{
-    USHORT opcode;
-    USHORT flags;
-    USHORT ret;
-    USHORT reserved;
-    ULONG data[6];
-} A222CmdDesc;
+```cmd
+bcdedit /set testsigning on
 ```
 
-命令结果一个描述符不够用可能会返回多个
+安装或临时加载：
 
-### PF，VF和VPORT
+```cmd
+pnputil /add-driver a222.inf /install
+:: WinPE 下直接：
+drvload a222.inf
+```
 
-每个function对应一个vport_id，其中PF固定为0，VF的vport_id从1开始。
+自己编译（需要 VS 2022 + WDK 10.0.26100.0）：
 
-### TQP
+```powershell
+msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
+```
 
-源码中未找到TQP的缩写来源，猜测是Transmission Queue Pair。每个TQP包含一个发送队列和一个接收队列。
+纯 C 协议单测在 Linux / WSL 下跑：
 
-### 中断
+```bash
+make -C tests test test-arm64
+```
 
-第0个向量是misc中断，网卡PF通过CRQ通知VF链路变化之类的东西后触发
+Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p 和静态 `VlanID` 都可以在设备管理器的「高级」页里改。
 
-第1个向量开始是Vport的TQP（可能是transmission(i.e. tx+rx) queue pair）对应的中断
+## 进度与路线图
 
-需要设置寄存器来开启中断：
+### 已完成
 
-中断配置基址为HCLGE_VECTOR_REG_BASE`0x20000` + (向量序号-1) * 4 + HCLGE_VECTOR_VF_OFFSET`0x100000` * vport_id
+- **基础与多队列**：PF 初始化（CSQ / Packet Buffer / TC0 TM）、多向量 MSI-X + GL interrupt coalescing、最多 8 队列 RSS + multi-queue TX、shared TQP 启停与 RX parking 加固
+- **数据面与 offload**：driver-managed cached DMA zero-copy RX pool、IPv4/TCP/UDP TX/RX checksum offload（含 v2 UDP tunnel 端口 erratum 软件 fallback）、TCPv4/v6 LSOv2（含 8-BD 窗口 erratum bounce linearize）、HW GRO/RSC（`0x0C10`）、9K Jumbo 与 multi-BD RX
+- **过滤与 VLAN**：32 项 PF 硬件 multicast MAC 表（溢出自动 fallback 到 MC promisc）、IEEE 802.1Q VLAN / 802.1p tagging 与静态 `VlanID`
+- **介质与电源**：光口 SFP 速率查询、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复
 
-- +0x0: 中断使能 1为开启
-- +0x100(HNS3_VECTOR_GL0_OFFSET): GL0 配置 `GL defines inter interrupt gap.`
-- +0x200(HNS3_VECTOR_GL1_OFFSET): GL1 配置
-- +0x300(HNS3_VECTOR_GL2_OFFSET): GL2 配置
-- +0x900(HNS3_VECTOR_RL_OFFSET): `RL (Interrupt Rate Limiter)`
-- +0xe00(HNS3_VECTOR_TX_QL_OFFSET): 只读 不知道是啥limit
-- +0xf00(HNS3_VECTOR_RX_QL_OFFSET)
+### 还没做 / 后续计划
 
+- **RoCEv2（HIP08）**：Windows 11 24H2 的 NetAdapterCx 2.5 没开放内核 NDKPI，原路做不了原生 SMB Direct。打算先写一套框架无关的 HIP08 RoCEv2 核心，走 WDF IOCTL / 用户态 NDv2；后面真需要 SMB Direct 再套 NDIS 6.8x Miniport
+- **其他缺失特性**：SR-IOV VF 与 CRQ、多 TC / DCB / PFC、HW stats 上报、PTP 时间戳、MACSec、Wake-on-LAN、HNS3 v3（rev `0x30`）适配、Driver Verifier 长期压测
+
+## 文档
+
+- [构建、测试与安装](docs/building.md)
+- [硬件细节](docs/hardware.md)
+- [项目架构](docs/architecture.md)
+
+## 开源协议
+
+`AGPL-3.0-or-later`，详见 [LICENSE](LICENSE)。
