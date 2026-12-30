@@ -14,4 +14,6 @@
 #include <net/ieee8021q.h>
 #include <net/logicaladdress.h>
 #include <net/packethash.h>
+#include <net/returncontext.h>
+#include <net/rsc.h>
 #include <net/virtualaddress.h>

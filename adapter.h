@@ -24,6 +24,7 @@ typedef struct _A222_ADAPTER
     WDFDMAENABLER DmaEnabler;
     WDFTIMER LinkTimer;
     WDFWORKITEM ResetWorkItem;
+    WDFWORKITEM RxPoolReapWorkItem;
 
     // main configuration register base address
     PVOID volatile ConfRegBase;
@@ -61,6 +62,7 @@ typedef struct _A222_ADAPTER
     WDFMEMORY TqpArrayMemory;
     A222TQP *TQPs;
     PHYSICAL_ADDRESS DummyRxSinkPa;
+    LIST_ENTRY RxPools;
     KSPIN_LOCK RingStateLock;
     KMUTEX MacStateLock;
     A222_TX_QUEUE *TxQueues[A222_MAX_QUEUES];
@@ -88,6 +90,9 @@ typedef struct _A222_ADAPTER
     volatile BOOLEAN RxCsumUdpEnabled;
     volatile BOOLEAN TxGsoIPv4Enabled;
     volatile BOOLEAN TxGsoIPv6Enabled;
+    volatile BOOLEAN RxRscIPv4Enabled;
+    volatile BOOLEAN RxRscIPv6Enabled;
+    BOOLEAN HwGroEnabled;
 
     // IEEE 802.1Q VLAN & priority tagging state
     BOOLEAN VlanConfigInitialized;

@@ -1812,17 +1812,28 @@ NTSTATUS A222InitHardwarePf(
         goto out;
     }
 
-    // Step 4: Disable HW GRO (0x0C10, allow NOT_SUPPORTED)
+    // Step 4: Program HW GRO state (0x0C10, allow NOT_SUPPORTED).
+    // Derive desired state from OS offload booleans (FALSE on initial boot; replays
+    // active RSC + RX checksum offload state on D3->D0 resume).
     {
+        BOOLEAN wantHwGro = (
+            ReadBooleanNoFence(&adapter->RxRscIPv4Enabled) &&
+            ReadBooleanNoFence(&adapter->RxRscIPv6Enabled) &&
+            ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled) &&
+            ReadBooleanNoFence(&adapter->RxCsumTcpEnabled))
+            ? TRUE : FALSE;
+
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_GRO_GENERIC_CONFIG, FALSE);
         A222GroConfigCmd *req = (A222GroConfigCmd *)desc.data;
-        req->groEn = 0u;
-        status = ExecuteCommandsSyncEx(adapter, &adapter->CSQ, &desc, 1u, 0u, TRUE, NULL);
+        req->groEn = wantHwGro ? 1u : 0u;
+        USHORT fwRet = 0u;
+        status = ExecuteCommandsSyncEx(adapter, &adapter->CSQ, &desc, 1u, 0u, TRUE, &fwRet);
         if (!NT_SUCCESS(status)) {
-            A222LogError("Step 4 (disable GRO 0x0C10) failed: 0x%08lx\n", status);
+            A222LogError("Step 4 (GRO config 0x0C10) failed: 0x%08lx\n", status);
             goto out;
         }
+        adapter->HwGroEnabled = (fwRet == 0u) ? wantHwGro : FALSE;
     }
 
     // Step 5: VLAN init
@@ -2247,6 +2258,59 @@ NTSTATUS A222SetRxVlanStrip(
             "RX VLAN strip %s (0x0F02 cfg=0x%02x)\n",
             enable ? "enabled" : "disabled",
             req->vportVlanCfg
+        );
+    }
+
+    TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS A222SetHwGro(
+    A222_ADAPTER *adapter,
+    BOOLEAN enable
+) {
+    TraceEntry(
+        TraceLoggingPointer(adapter, "Adapter"),
+        TraceLoggingBoolean(enable, "Enable")
+    );
+
+    if (!A222IsCsqReady(adapter)) {
+        adapter->HwGroEnabled = enable;
+        TraceExitResult(STATUS_SUCCESS);
+        return STATUS_SUCCESS;
+    }
+
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_GRO_GENERIC_CONFIG, FALSE);
+    A222GroConfigCmd *req = (A222GroConfigCmd *)desc.data;
+    req->groEn = enable ? 1u : 0u;
+
+    USHORT fwRet = 0u;
+    NTSTATUS status = ExecuteCommandsSyncEx(
+        adapter,
+        &adapter->CSQ,
+        &desc,
+        1u,
+        0u,
+        TRUE,
+        &fwRet
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222SetHwGro(%u) failed: 0x%08lx\n", enable ? 1u : 0u, status);
+    } else if (fwRet != 0u) {
+        adapter->HwGroEnabled = FALSE;
+        A222LogInfo(
+            "A222SetHwGro(%u): firmware returned 0x%04x (HW GRO unsupported)\n",
+            enable ? 1u : 0u,
+            fwRet
+        );
+    } else {
+        adapter->HwGroEnabled = enable;
+        A222LogInfo(
+            "HW GRO %s (0x0C10 groEn=%u)\n",
+            enable ? "enabled" : "disabled",
+            req->groEn
         );
     }
 
@@ -3130,8 +3194,8 @@ NTSTATUS A222ResumeHardware(
         goto out;
     }
 
-    A222LogInfo("HNS3 hardware resume complete (MTU=%lu MC=%lu RSS=%u)\n",
-        adapter->MtuSize, savedMcCount, savedRssEnabled ? 1u : 0u);
+    A222LogInfo("HNS3 hardware resume complete (MTU=%lu MC=%lu RSS=%u GRO=%u)\n",
+        adapter->MtuSize, savedMcCount, savedRssEnabled ? 1u : 0u, adapter->HwGroEnabled ? 1u : 0u);
 
 out:
     TraceExitResult(status);

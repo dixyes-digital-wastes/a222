@@ -12,6 +12,7 @@ NTSTATUS A222SyncMulticastList(
     _Out_ BOOLEAN *mcOverflow
 );
 NTSTATUS A222SetMtu(_In_ A222_ADAPTER *adapter, _In_ ULONG mtuSize);
+NTSTATUS A222SetHwGro(_In_ A222_ADAPTER *adapter, _In_ BOOLEAN enable);
 NTSTATUS A222SetRxVlanStrip(_In_ A222_ADAPTER *adapter, _In_ BOOLEAN enable);
 NTSTATUS A222SetRssHashKey(
     _In_ A222_ADAPTER *adapter,

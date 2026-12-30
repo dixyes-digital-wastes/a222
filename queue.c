@@ -3,6 +3,7 @@
 #include "a222_magics.h"
 #include "adapter.h"
 #include "command.h"
+#include "device.h"
 #include "hns3_proto.h"
 #include "hw_init.h"
 #include "interrupt.h"
@@ -17,6 +18,8 @@
 #define A222_TX_BOUNCE_BUF_SIZE    65536u
 #define A222_TX_NO_BOUNCE_SLOT     0xFFu
 #define A222_QUEUE_POOL_TAG        'Q22A'
+#define A222_RX_POOL_TAG           'P22A'
+#define A222_RX_CHUNK_BYTES        65536u
 
 C_ASSERT(NetPacketRxChecksumEvaluationNotChecked == HNS3_CSUM_EVAL_NOT_CHECKED);
 C_ASSERT(NetPacketRxChecksumEvaluationValid == HNS3_CSUM_EVAL_VALID);
@@ -63,16 +66,52 @@ struct _A222_TX_QUEUE
     volatile LONG NotificationArmed;
 };
 
+typedef struct _A222_RX_BUFFER_POOL A222_RX_BUFFER_POOL;
+
+typedef struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _A222_RX_BUFFER
+{
+    SLIST_ENTRY ListEntry;
+    A222_RX_BUFFER_POOL *Pool;
+    PUCHAR Va;
+    PHYSICAL_ADDRESS Pa;
+    ULONG64 Reserved;
+} A222_RX_BUFFER;
+
+C_ASSERT((sizeof(A222_RX_BUFFER) % MEMORY_ALLOCATION_ALIGNMENT) == 0);
+
+struct DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) _A222_RX_BUFFER_POOL
+{
+    SLIST_HEADER FreeList;
+    LIST_ENTRY PoolLink;
+    A222_ADAPTER *Adapter;
+    PDMA_ADAPTER DmaAdapter;
+    PVOID *ChunkVa;
+    PHYSICAL_ADDRESS *ChunkPa;
+    A222_RX_BUFFER *Buffers;
+    ULONG ChunkCount;
+    ULONG ChunkBytes;
+    ULONG TotalBuffers;
+    USHORT RxBufSize;
+    USHORT TqpId;
+    volatile LONG RefCount;
+    volatile LONG Retired;
+    volatile LONG RefillNeeded;
+};
+
 struct _A222_RX_QUEUE
 {
     A222_ADAPTER *Adapter;
     NETPACKETQUEUE Queue;
     const NET_RING_COLLECTION *Rings;
-    NET_EXTENSION LogicalAddressExt;
     NET_EXTENSION VirtualAddressExt;
+    NET_EXTENSION ReturnContextExt;
     NET_EXTENSION ChecksumExt;
     NET_EXTENSION HashExt;
     NET_EXTENSION Ieee8021QExt;
+    NET_EXTENSION RscExt;
+
+    A222_RX_BUFFER_POOL *BufferPool;
+    A222_RX_BUFFER **PostedBufs;
 
     USHORT TqpId;
     USHORT DescCount;
@@ -1711,6 +1750,369 @@ static VOID EvtTxQueueCleanup(
  * ============================================================================ */
 
 _Use_decl_annotations_
+/* ============================================================================
+ * Driver-Managed Cached RX Buffer Pool (Zero-Copy Multi-Fragment / HW GRO)
+ * ============================================================================ */
+
+static EVT_WDF_WORKITEM EvtRxPoolReapWorkItem;
+
+static VOID A222ScheduleRxPoolReap(
+    _In_opt_ A222_ADAPTER *adapter
+) {
+    if (adapter == NULL) {
+        return;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    if (adapter->RxPoolReapWorkItem != NULL) {
+        WdfWorkItemEnqueue(adapter->RxPoolReapWorkItem);
+    }
+    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+}
+
+_Use_decl_annotations_
+static VOID EvtRxPoolReapWorkItem(
+    WDFWORKITEM workItem
+) {
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    if (device == NULL) {
+        return;
+    }
+    A222_DEVICE *devCtx = A222GetDeviceContext(device);
+    if (devCtx == NULL || devCtx->Adapter == NULL) {
+        return;
+    }
+    A222ReapRetiredRxPools(devCtx->Adapter, FALSE);
+}
+
+_Use_decl_annotations_
+NTSTATUS A222CreateRxPoolReapWorkItem(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (adapter->RxPoolReapWorkItem != NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    WDF_WORKITEM_CONFIG config;
+    WDF_WORKITEM_CONFIG_INIT(&config, EvtRxPoolReapWorkItem);
+    config.AutomaticSerialization = FALSE;
+
+    WDF_OBJECT_ATTRIBUTES attrs;
+    WDF_OBJECT_ATTRIBUTES_INIT(&attrs);
+    attrs.ParentObject = adapter->WdfDevice;
+
+    WDFWORKITEM wi = NULL;
+    NTSTATUS status = WdfWorkItemCreate(&config, &attrs, &wi);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("WdfWorkItemCreate for RX pool reaper failed: 0x%08lx\n", status);
+        return status;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    adapter->RxPoolReapWorkItem = wi;
+    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+VOID A222DeleteRxPoolReapWorkItem(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL) {
+        return;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+    WDFWORKITEM wi = adapter->RxPoolReapWorkItem;
+    adapter->RxPoolReapWorkItem = NULL;
+    KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+
+    if (wi != NULL) {
+        WdfWorkItemFlush(wi);
+        WdfObjectDelete(wi);
+    }
+}
+
+_IRQL_requires_(PASSIVE_LEVEL)
+static VOID A222FreeRxBufferPool(
+    _In_ _Post_invalid_ A222_RX_BUFFER_POOL *pool
+) {
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (pool == NULL) {
+        return;
+    }
+
+    if (pool->ChunkVa != NULL && pool->ChunkPa != NULL && pool->DmaAdapter != NULL) {
+        for (ULONG c = 0u; c < pool->ChunkCount; c++) {
+            if (pool->ChunkVa[c] != NULL) {
+                pool->DmaAdapter->DmaOperations->FreeCommonBuffer(
+                    pool->DmaAdapter,
+                    pool->ChunkBytes,
+                    pool->ChunkPa[c],
+                    pool->ChunkVa[c],
+                    TRUE
+                );
+                pool->ChunkVa[c] = NULL;
+            }
+        }
+    }
+
+    if (pool->ChunkVa != NULL) {
+        ExFreePoolWithTag(pool->ChunkVa, A222_RX_POOL_TAG);
+    }
+    if (pool->ChunkPa != NULL) {
+        ExFreePoolWithTag(pool->ChunkPa, A222_RX_POOL_TAG);
+    }
+    if (pool->Buffers != NULL) {
+        ExFreePoolWithTag(pool->Buffers, A222_RX_POOL_TAG);
+    }
+    ExFreePoolWithTag(pool, A222_RX_POOL_TAG);
+}
+
+static NTSTATUS A222CreateRxBufferPool(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId,
+    _In_ USHORT rxBufSize,
+    _In_ USHORT descCount,
+    _Outptr_ A222_RX_BUFFER_POOL **outPool
+) {
+    *outPool = NULL;
+
+    if (adapter == NULL || adapter->DmaEnabler == NULL ||
+        rxBufSize == 0u || (A222_RX_CHUNK_BYTES % rxBufSize) != 0u ||
+        descCount == 0u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PDMA_ADAPTER dmaAdapter = WdfDmaEnablerWdmGetDmaAdapter(
+        adapter->DmaEnabler,
+        WdfDmaDirectionReadFromDevice
+    );
+    if (dmaAdapter == NULL ||
+        dmaAdapter->DmaOperations == NULL ||
+        dmaAdapter->DmaOperations->AllocateCommonBuffer == NULL ||
+        dmaAdapter->DmaOperations->FreeCommonBuffer == NULL) {
+        return STATUS_NOT_SUPPORTED;
+    }
+
+    ULONG bufsPerChunk = A222_RX_CHUNK_BYTES / (ULONG)rxBufSize;
+    // Provision 4x DescCount at 2KB (4096 bufs = 8MB/queue, matching 4096 fragRing)
+    // so multi-stream 64KB HW GRO bursts held in tcpip.sys never exhaust FreeList.
+    ULONG poolMult = (rxBufSize <= A222_RX_BUF_SIZE_2K) ? 4u : 2u;
+    ULONG minBufs = (ULONG)descCount * poolMult;
+    ULONG chunkCount = (minBufs + bufsPerChunk - 1u) / bufsPerChunk;
+    ULONG totalBufs = chunkCount * bufsPerChunk;
+
+    A222_RX_BUFFER_POOL *pool = (A222_RX_BUFFER_POOL *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(A222_RX_BUFFER_POOL),
+        A222_RX_POOL_TAG
+    );
+    if (pool == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    InitializeSListHead(&pool->FreeList);
+    InitializeListHead(&pool->PoolLink);
+    pool->Adapter = adapter;
+    pool->DmaAdapter = dmaAdapter;
+    pool->ChunkCount = chunkCount;
+    pool->ChunkBytes = A222_RX_CHUNK_BYTES;
+    pool->TotalBuffers = totalBufs;
+    pool->RxBufSize = rxBufSize;
+    pool->TqpId = tqpId;
+    pool->RefCount = 1;
+    pool->Retired = 0;
+    pool->RefillNeeded = 0;
+
+    pool->ChunkVa = (PVOID *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)chunkCount * sizeof(PVOID),
+        A222_RX_POOL_TAG
+    );
+    pool->ChunkPa = (PHYSICAL_ADDRESS *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)chunkCount * sizeof(PHYSICAL_ADDRESS),
+        A222_RX_POOL_TAG
+    );
+    pool->Buffers = (A222_RX_BUFFER *)ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        (SIZE_T)totalBufs * sizeof(A222_RX_BUFFER),
+        A222_RX_POOL_TAG
+    );
+    if (pool->ChunkVa == NULL || pool->ChunkPa == NULL || pool->Buffers == NULL) {
+        A222FreeRxBufferPool(pool);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ULONG bufIdx = 0u;
+    for (ULONG c = 0u; c < chunkCount; c++) {
+        PHYSICAL_ADDRESS chunkPa = { 0 };
+        // Hi1620/HNS3 DMA is hardware cache-coherent; allocate cached common buffers
+        // so ARM64 CPU accesses RX packet headers/payloads at full WBWA speed.
+        PVOID chunkVa = dmaAdapter->DmaOperations->AllocateCommonBuffer(
+            dmaAdapter,
+            pool->ChunkBytes,
+            &chunkPa,
+            TRUE
+        );
+        if (chunkVa == NULL) {
+            A222LogError(
+                "RX queue %u: AllocateCommonBuffer(chunk %lu/%lu, %luB) failed\n",
+                tqpId,
+                c,
+                chunkCount,
+                pool->ChunkBytes
+            );
+            A222FreeRxBufferPool(pool);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        pool->ChunkVa[c] = chunkVa;
+        pool->ChunkPa[c] = chunkPa;
+
+        for (ULONG j = 0u; j < bufsPerChunk; j++) {
+            A222_RX_BUFFER *buf = &pool->Buffers[bufIdx++];
+            SIZE_T off = (SIZE_T)j * (SIZE_T)rxBufSize;
+            buf->Pool = pool;
+            buf->Va = (PUCHAR)chunkVa + off;
+            buf->Pa.QuadPart = chunkPa.QuadPart + (LONGLONG)off;
+            InterlockedPushEntrySList(&pool->FreeList, &buf->ListEntry);
+        }
+    }
+
+    // Track every live pool on adapter->RxPools from creation so ReleaseHardware
+    // cannot miss a pool in flight between EvtRxQueueCleanup and DmaEnabler deletion.
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        InsertTailList(&adapter->RxPools, &pool->PoolLink);
+        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    }
+
+    *outPool = pool;
+    return STATUS_SUCCESS;
+}
+
+static VOID A222ReclaimPostedRxBuffers(
+    _Inout_ A222_RX_QUEUE *rx
+) {
+    if (rx == NULL || rx->PostedBufs == NULL || rx->BufferPool == NULL) {
+        return;
+    }
+
+    for (USHORT i = 0u; i < rx->DescCount; i++) {
+        A222_RX_BUFFER *buf = rx->PostedBufs[i];
+        if (buf != NULL) {
+            rx->PostedBufs[i] = NULL;
+            InterlockedPushEntrySList(&rx->BufferPool->FreeList, &buf->ListEntry);
+        }
+    }
+}
+
+_Use_decl_annotations_
+VOID A222ReturnRxBuffer(
+    NETADAPTER netAdapter,
+    NET_FRAGMENT_RETURN_CONTEXT_HANDLE rxReturnContext
+) {
+    UNREFERENCED_PARAMETER(netAdapter);
+
+    A222_RX_BUFFER *buf = (A222_RX_BUFFER *)rxReturnContext;
+    if (buf == NULL || buf->Pool == NULL) {
+        return;
+    }
+
+    A222_RX_BUFFER_POOL *pool = buf->Pool;
+    A222_ADAPTER *adapter = pool->Adapter;
+    InterlockedPushEntrySList(&pool->FreeList, &buf->ListEntry);
+
+    if (InterlockedCompareExchange(&pool->RefillNeeded, 0, 1) == 1) {
+        if (adapter != NULL && pool->TqpId < A222_MAX_QUEUES) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+            A222_RX_QUEUE *rx = adapter->RxQueues[pool->TqpId];
+            if (rx != NULL && rx->BufferPool == pool) {
+                A222RxQueueNotify(rx);
+            }
+            KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+        }
+    }
+
+    // Decrement RefCount strictly LAST so pool remains valid throughout push/notify.
+    // If the retired pool just reached 0 outstanding buffers, schedule PASSIVE_LEVEL reap.
+    if (InterlockedDecrement(&pool->RefCount) == 0) {
+        A222ScheduleRxPoolReap(adapter);
+    }
+}
+
+_Use_decl_annotations_
+VOID A222ReapRetiredRxPools(
+    A222_ADAPTER *adapter,
+    BOOLEAN waitForAll
+) {
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    if (adapter == NULL) {
+        return;
+    }
+
+    ULONG waitIterations = 0u;
+    for (;;) {
+        LIST_ENTRY toFree;
+        InitializeListHead(&toFree);
+        BOOLEAN anyRemaining = FALSE;
+
+        KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        PLIST_ENTRY cur = adapter->RxPools.Flink;
+        while (cur != &adapter->RxPools) {
+            PLIST_ENTRY next = cur->Flink;
+            A222_RX_BUFFER_POOL *pool = CONTAINING_RECORD(cur, A222_RX_BUFFER_POOL, PoolLink);
+            if (InterlockedCompareExchange(&pool->Retired, 0, 0) != 0 &&
+                InterlockedCompareExchange(&pool->RefCount, 0, 0) == 0) {
+                RemoveEntryList(cur);
+                InsertTailList(&toFree, cur);
+            } else {
+                anyRemaining = TRUE;
+            }
+            cur = next;
+        }
+        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+
+        while (!IsListEmpty(&toFree)) {
+            PLIST_ENTRY entry = RemoveHeadList(&toFree);
+            A222_RX_BUFFER_POOL *pool = CONTAINING_RECORD(entry, A222_RX_BUFFER_POOL, PoolLink);
+            A222FreeRxBufferPool(pool);
+        }
+
+        KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+        if (!anyRemaining || !waitForAll) {
+            break;
+        }
+
+        waitIterations++;
+        if ((waitIterations % 500u) == 0u) {
+            A222LogError(
+                "A222ReapRetiredRxPools: still waiting for upper layers to return RX buffers (%lu ms)\n",
+                waitIterations * 10u
+            );
+        }
+
+        LARGE_INTEGER delay10ms;
+        delay10ms.QuadPart = -100000LL;
+        KeDelayExecutionThread(KernelMode, FALSE, &delay10ms);
+    }
+}
+
 NTSTATUS A222CreateRxQueue(
     A222_ADAPTER *adapter,
     NETRXQUEUE_INIT *rxQueueInit
@@ -1722,6 +2124,8 @@ NTSTATUS A222CreateRxQueue(
         TraceLoggingPointer(adapter, "Adapter"),
         TraceLoggingUInt32(queueId, "QueueId")
     );
+
+    A222ReapRetiredRxPools(adapter, FALSE);
 
     if (adapter == NULL || adapter->TQPs == NULL ||
         queueId >= adapter->ActiveQueueCount ||
@@ -1775,24 +2179,29 @@ NTSTATUS A222CreateRxQueue(
     NET_EXTENSION_QUERY extQuery;
     NET_EXTENSION_QUERY_INIT(
         &extQuery,
-        NET_FRAGMENT_EXTENSION_LOGICAL_ADDRESS_NAME,
-        NET_FRAGMENT_EXTENSION_LOGICAL_ADDRESS_VERSION_1,
-        NetExtensionTypeFragment
-    );
-    NetRxQueueGetExtension(queue, &extQuery, &rx->LogicalAddressExt);
-    if (!rx->LogicalAddressExt.Enabled) {
-        status = STATUS_NOT_SUPPORTED;
-        A222LogError("RX queue logical address extension is not enabled\n");
-        goto out;
-    }
-
-    NET_EXTENSION_QUERY_INIT(
-        &extQuery,
         NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_NAME,
         NET_FRAGMENT_EXTENSION_VIRTUAL_ADDRESS_VERSION_1,
         NetExtensionTypeFragment
     );
     NetRxQueueGetExtension(queue, &extQuery, &rx->VirtualAddressExt);
+    if (!rx->VirtualAddressExt.Enabled) {
+        status = STATUS_NOT_SUPPORTED;
+        A222LogError("RX queue virtual address extension is not enabled\n");
+        goto out;
+    }
+
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_FRAGMENT_EXTENSION_RETURN_CONTEXT_NAME,
+        NET_FRAGMENT_EXTENSION_RETURN_CONTEXT_VERSION_1,
+        NetExtensionTypeFragment
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->ReturnContextExt);
+    if (!rx->ReturnContextExt.Enabled) {
+        status = STATUS_NOT_SUPPORTED;
+        A222LogError("RX queue return context extension is not enabled\n");
+        goto out;
+    }
 
     NET_EXTENSION_QUERY_INIT(
         &extQuery,
@@ -1818,6 +2227,14 @@ NTSTATUS A222CreateRxQueue(
     );
     NetRxQueueGetExtension(queue, &extQuery, &rx->Ieee8021QExt);
 
+    NET_EXTENSION_QUERY_INIT(
+        &extQuery,
+        NET_PACKET_EXTENSION_RSC_NAME,
+        NET_PACKET_EXTENSION_RSC_VERSION_1,
+        NetExtensionTypePacket
+    );
+    NetRxQueueGetExtension(queue, &extQuery, &rx->RscExt);
+
     const NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
     USHORT rxDescCount = A222ComputeRxDescCount(adapter, fr->NumberOfElements);
     if (rxDescCount < A222_MIN_TQP_DESC_NUM) {
@@ -1832,6 +2249,37 @@ NTSTATUS A222CreateRxQueue(
     }
     rx->DescCount = rxDescCount;
 
+    WDF_OBJECT_ATTRIBUTES postedAttr;
+    WDF_OBJECT_ATTRIBUTES_INIT(&postedAttr);
+    postedAttr.ParentObject = queue;
+    WDFMEMORY postedMem = NULL;
+    SIZE_T postedBytes = (SIZE_T)rx->DescCount * sizeof(A222_RX_BUFFER *);
+    status = WdfMemoryCreate(
+        &postedAttr,
+        NonPagedPoolNx,
+        A222_QUEUE_POOL_TAG,
+        postedBytes,
+        &postedMem,
+        (PVOID *)&rx->PostedBufs
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("WdfMemoryCreate for RxPostedBufs failed: 0x%08lx\n", status);
+        goto out;
+    }
+    RtlZeroMemory(rx->PostedBufs, postedBytes);
+
+    status = A222CreateRxBufferPool(
+        adapter,
+        rx->TqpId,
+        rx->RxBufSize,
+        rx->DescCount,
+        &rx->BufferPool
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222CreateRxBufferPool(q=%u) failed: 0x%08lx\n", rx->TqpId, status);
+        goto out;
+    }
+
     {
         KIRQL oldIrql;
         KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
@@ -1840,17 +2288,18 @@ NTSTATUS A222CreateRxQueue(
     }
 
     A222LogInfo(
-        "Created RX queue %u: descCount=%u pktRing=%u fragRing=%u rxBuf=%u bdType=%lu vaExt=%u csumExt=%u hashExt=%u vlanExt=%u\n",
+        "Created RX queue %u: descCount=%u poolBufs=%lu pktRing=%u fragRing=%u rxBuf=%u bdType=%lu csumExt=%u hashExt=%u vlanExt=%u rscExt=%u\n",
         rx->TqpId,
         rx->DescCount,
+        rx->BufferPool->TotalBuffers,
         NetRingCollectionGetPacketRing(rx->Rings)->NumberOfElements,
         fr->NumberOfElements,
         rx->RxBufSize,
         rx->RxBdLenType,
-        rx->VirtualAddressExt.Enabled ? 1u : 0u,
         rx->ChecksumExt.Enabled ? 1u : 0u,
         rx->HashExt.Enabled ? 1u : 0u,
-        rx->Ieee8021QExt.Enabled ? 1u : 0u
+        rx->Ieee8021QExt.Enabled ? 1u : 0u,
+        rx->RscExt.Enabled ? 1u : 0u
     );
 
 out:
@@ -1884,6 +2333,9 @@ static VOID EvtRxQueueStart(
     rx->Primed = FALSE;
     rx->DropUntilFe = FALSE;
     InterlockedExchange(&rx->NotificationArmed, 0);
+    if (rx->BufferPool != NULL) {
+        InterlockedExchange(&rx->BufferPool->RefillNeeded, 0);
+    }
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
 
@@ -1971,41 +2423,48 @@ static VOID EvtRxQueueAdvance(
     NET_RING *pr = NetRingCollectionGetPacketRing(rx->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
 
-    if (adapter->ConfRegBase == NULL) {
+    A222_RX_BUFFER_POOL *pool = rx->BufferPool;
+    if (adapter->ConfRegBase == NULL || pool == NULL || rx->PostedBufs == NULL) {
         return;
     }
 
-    // Case 1: Initial prime — populate all rx->DescCount BDs before enabling RING_EN_REG = 1.
+    // Case 1: Initial prime — populate all rx->DescCount BDs from driver RX buffer pool
+    // before enabling shared RING_EN_REG = 1.
     if (!rx->Primed) {
-        UINT32 avail = NetRingGetRangeCount(fr, fr->NextIndex, fr->EndIndex);
-        if (avail < (UINT32)rx->DescCount) {
-            return;
-        }
+        for (;;) {
+            USHORT primed = 0u;
+            BOOLEAN exhausted = FALSE;
+            for (USHORT i = 0u; i < rx->DescCount; i++) {
+                PSLIST_ENTRY entry = InterlockedPopEntrySList(&pool->FreeList);
+                if (entry == NULL) {
+                    A222LogError(
+                        "RX queue %u: buffer pool exhausted during prime (%u/%u)\n",
+                        rx->TqpId,
+                        primed,
+                        rx->DescCount
+                    );
+                    A222ReclaimPostedRxBuffers(rx);
+                    exhausted = TRUE;
+                    break;
+                }
+                A222_RX_BUFFER *buf = CONTAINING_RECORD(entry, A222_RX_BUFFER, ListEntry);
+                rx->PostedBufs[i] = buf;
+                A222PacketDesc *d = &tqp->RxDesc[i];
+                d->addr = (UINT64)buf->Pa.QuadPart;
+                d->rx.BDBaseInfo = 0u;
+                primed++;
+            }
 
-        // Defensive check: verify all initial fragments meet HW RX BD buffer size before DMA.
-        UINT32 checkIdx = fr->NextIndex;
-        for (USHORT i = 0u; i < rx->DescCount; i++) {
-            const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, checkIdx);
-            if ((ULONG)frag->Capacity < (ULONG)rx->RxBufSize) {
-                A222LogError(
-                    "RX queue %u: fragment capacity %llu < RxBufSize %u; aborting prime\n",
-                    rx->TqpId,
-                    (unsigned long long)frag->Capacity,
-                    rx->RxBufSize
-                );
+            if (!exhausted) {
+                InterlockedExchange(&pool->RefillNeeded, 0);
+                break;
+            }
+
+            InterlockedExchange(&pool->RefillNeeded, 1);
+            KeMemoryBarrier();
+            if (QueryDepthSList(&pool->FreeList) < rx->DescCount) {
                 return;
             }
-            checkIdx = NetRingIncrementIndex(fr, checkIdx);
-        }
-
-        for (USHORT i = 0u; i < rx->DescCount; i++) {
-            UINT32 fIdx = fr->NextIndex;
-            NET_FRAGMENT_LOGICAL_ADDRESS *la =
-                NetExtensionGetFragmentLogicalAddress(&rx->LogicalAddressExt, fIdx);
-            A222PacketDesc *d = &tqp->RxDesc[i];
-            d->addr = la->LogicalAddress;
-            d->rx.BDBaseInfo = 0u;
-            fr->NextIndex = NetRingIncrementIndex(fr, fIdx);
         }
 
         rx->NextToUse = 0u;
@@ -2040,10 +2499,10 @@ static VOID EvtRxQueueAdvance(
         return;
     }
 
-    // Case 2: Steady-state drain — poll-safe Multi-BD RX Scatter-Gather (1..A222_MAX_RX_BD_PER_PKT).
+    // Case 2: Steady-state drain — zero-copy Multi-BD RX Scatter-Gather (1..A222_MAX_RX_BD_PER_PKT).
     while (rx->PostedCount > 0u &&
            pr->BeginIndex != pr->EndIndex &&
-           fr->BeginIndex != fr->NextIndex) {
+           fr->BeginIndex != fr->EndIndex) {
         USHORT maxScan = (rx->PostedCount < A222_MAX_RX_BD_PER_PKT)
             ? rx->PostedCount
             : (USHORT)A222_MAX_RX_BD_PER_PKT;
@@ -2075,8 +2534,7 @@ static VOID EvtRxQueueAdvance(
             break;
         }
 
-        if (NetRingGetRangeCount(fr, fr->BeginIndex, fr->NextIndex) < (UINT32)bdCount ||
-            NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex) < (UINT32)bdCount) {
+        if (NetRingGetRangeCount(fr, fr->BeginIndex, fr->EndIndex) < (UINT32)bdCount) {
             break;
         }
 
@@ -2085,16 +2543,17 @@ static VOID EvtRxQueueAdvance(
         KeMemoryBarrier();
 
         USHORT bdSizes[A222_MAX_RX_BD_PER_PKT] = { 0 };
+        A222_RX_BUFFER *pktBufs[A222_MAX_RX_BD_PER_PKT] = { 0 };
         USHORT curIdx = rx->NextToClean;
         USHORT lastIdx = curIdx;
-        BOOLEAN fragCapOk = TRUE;
+        BOOLEAN bufsOk = TRUE;
 
         for (USHORT k = 0u; k < bdCount; k++) {
             bdSizes[k] = ReadUShortNoFence(&tqp->RxDesc[curIdx].rx.size);
-            UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
-            const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
-            if ((ULONG)bdSizes[k] > (ULONG)frag->Capacity) {
-                fragCapOk = FALSE;
+            pktBufs[k] = rx->PostedBufs[curIdx];
+            rx->PostedBufs[curIdx] = NULL;
+            if (pktBufs[k] == NULL || bdSizes[k] > rx->RxBufSize) {
+                bufsOk = FALSE;
             }
             lastIdx = curIdx;
             curIdx = hns3_ring_advance(curIdx, 1u, rx->DescCount);
@@ -2108,11 +2567,12 @@ static VOID EvtRxQueueAdvance(
         USHORT rxVlanTag = ReadUShortNoFence(&lastDesc->rx.vlanTag);
         ULONG olInfo = ReadULongNoFence(&lastDesc->rx.olInfo);
 
-        NET_FRAGMENT *firstFrag = NetRingGetFragmentAtIndex(fr, fr->BeginIndex);
-        ULONG maxFrameAllowed = adapter->MtuSize + ETH_LENGTH_OF_HEADER + 8u;
-        if (maxFrameAllowed > (ULONG)firstFrag->Capacity) {
-            maxFrameAllowed = (ULONG)firstFrag->Capacity;
-        }
+        hns3_rx_gro_info_t groInfo;
+        hns3_rx_gro_decode(lastBdInfo, l234, &groInfo);
+
+        ULONG maxFrameAllowed = groInfo.is_gro
+            ? HNS3_MAX_GRO_PKT_LEN
+            : (adapter->MtuSize + ETH_LENGTH_OF_HEADER + 8u);
         if (maxFrameAllowed > 0xFFFFu) {
             maxFrameAllowed = 0xFFFFu;
         }
@@ -2138,64 +2598,40 @@ static VOID EvtRxQueueAdvance(
         BOOLEAN packetValid = (
             foundFe &&
             !rx->DropUntilFe &&
-            fragCapOk &&
+            bufsOk &&
             rxVlanAccepted &&
             !hns3_rx_bd_has_error(l234, pktLen, maxTotalLen) &&
             hns3_rx_validate_sg_lengths(bdSizes, bdCount, pktLen, rx->RxBufSize, maxTotalLen))
             ? TRUE : FALSE;
 
-        // Under NetRxFragmentBufferAttachmentModeSystem, NetAdapterCx pre-allocates
-        // each fragment >= MaximumFrameSize and expects 1:1 packet-to-fragment attachment.
-        // Coalesce multi-BD (>4KB jumbo) tail fragments into fragment 0 and emit ignored
-        // 1-fragment packets for trailing BDs so packet/fragment rings stay strictly 1:1.
-        if (packetValid && bdCount > 1u) {
-            if (!rx->VirtualAddressExt.Enabled || (ULONG)firstFrag->Capacity < (ULONG)pktLen) {
-                packetValid = FALSE;
-            } else {
-                NET_FRAGMENT_VIRTUAL_ADDRESS *f0Va =
-                    NetExtensionGetFragmentVirtualAddress(&rx->VirtualAddressExt, fr->BeginIndex);
-                if (f0Va == NULL || f0Va->VirtualAddress == NULL) {
-                    packetValid = FALSE;
-                } else {
-                    PUCHAR dstBase = (PUCHAR)f0Va->VirtualAddress;
-                    ULONG dstOff = (ULONG)bdSizes[0];
-                    for (USHORT k = 1u; k < bdCount; k++) {
-                        UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
-                        const NET_FRAGMENT_VIRTUAL_ADDRESS *fkVa =
-                            NetExtensionGetFragmentVirtualAddress(&rx->VirtualAddressExt, fIdx);
-                        if (fkVa == NULL || fkVa->VirtualAddress == NULL) {
-                            packetValid = FALSE;
-                            break;
-                        }
-                        RtlCopyMemory(dstBase + dstOff, fkVa->VirtualAddress, bdSizes[k]);
-                        dstOff += (ULONG)bdSizes[k];
-                    }
-                }
-            }
-        }
-
-        NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
-        RtlZeroMemory(pkt, sizeof(*pkt));
-        pkt->FragmentIndex = fr->BeginIndex;
-        pkt->FragmentCount = 1u;
+        rx->NextToClean = hns3_ring_advance(rx->NextToClean, bdCount, rx->DescCount);
+        rx->PostedCount = (USHORT)(rx->PostedCount - bdCount);
 
         if (packetValid) {
-            firstFrag->ValidLength = pktLen;
-            firstFrag->Offset = 0u;
+            InterlockedAdd(&pool->RefCount, (LONG)bdCount);
+
+            NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
+            RtlZeroMemory(pkt, sizeof(*pkt));
+            pkt->FragmentIndex = fr->BeginIndex;
+            pkt->FragmentCount = bdCount;
             pkt->Ignore = 0u;
             pkt->Layout.Layer2Type = NetPacketLayer2TypeEthernet;
 
-            for (USHORT k = 1u; k < bdCount; k++) {
+            // Attach all bdCount scatter-gather driver buffers zero-copy to this NET_PACKET.
+            for (USHORT k = 0u; k < bdCount; k++) {
                 UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
-                UINT32 pIdx = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)k);
-                NET_FRAGMENT *tailFrag = NetRingGetFragmentAtIndex(fr, fIdx);
-                NET_PACKET *tailPkt = NetRingGetPacketAtIndex(pr, pIdx);
-                tailFrag->ValidLength = 0u;
-                tailFrag->Offset = 0u;
-                RtlZeroMemory(tailPkt, sizeof(*tailPkt));
-                tailPkt->FragmentIndex = fIdx;
-                tailPkt->FragmentCount = 1u;
-                tailPkt->Ignore = 1u;
+                NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
+                frag->Capacity = rx->RxBufSize;
+                frag->ValidLength = bdSizes[k];
+                frag->Offset = 0u;
+
+                NET_FRAGMENT_VIRTUAL_ADDRESS *fva =
+                    NetExtensionGetFragmentVirtualAddress(&rx->VirtualAddressExt, fIdx);
+                fva->VirtualAddress = pktBufs[k]->Va;
+
+                NET_FRAGMENT_RETURN_CONTEXT *retCtx =
+                    NetExtensionGetFragmentReturnContext(&rx->ReturnContextExt, fIdx);
+                retCtx->Handle = (NET_FRAGMENT_RETURN_CONTEXT_HANDLE)pktBufs[k];
             }
 
             hns3_rx_csum_result_t csumRes;
@@ -2209,8 +2645,30 @@ static VOID EvtRxQueueAdvance(
                 &csumRes
             );
 
+            // HNS3 v2 HW GRO validates every segment checksum before merging, updates
+            // IP length/IPv4 header checksum, and leaves the merged TCP checksum stale.
+            // Report valid L3/L4 checksums and RSC count only for non-tunneled,
+            // error-free, non-fragmented IPv4(no-opt)/IPv6(no-ext) TCP coalesced frames.
+            UINT8 ol4Id = (UINT8)((olInfo >> HNS3_RXD_OL4ID_SHIFT) & HNS3_RXD_OL4ID_MASK);
+            BOOLEAN validGroTcp = (
+                groInfo.is_gro &&
+                ol4Id == 0u &&
+                !csumRes.is_frag &&
+                (l234 & (HNS3_RXD_L3E_MASK | HNS3_RXD_L4E_MASK |
+                         HNS3_RXD_OL3E_MASK | HNS3_RXD_OL4E_MASK)) == 0u &&
+                (csumRes.l3_id == HNS3_RX_L3_IPV4 || csumRes.l3_id == HNS3_RX_L3_IPV6) &&
+                csumRes.l4_id == HNS3_RX_L4_TCP)
+                ? TRUE : FALSE;
+
+            if (validGroTcp) {
+                if (csumRes.l3_id == HNS3_RX_L3_IPV4) {
+                    csumRes.l3_eval = HNS3_CSUM_EVAL_VALID;
+                }
+                csumRes.l4_eval = HNS3_CSUM_EVAL_VALID;
+            }
+
             // Populate Layer3Type & Layer4Type so NetAdapterCx maps NET_PACKET_CHECKSUM
-            // into NDIS receive checksum offload info.
+            // and NET_PACKET_RSC into NDIS receive offload info.
             switch (csumRes.l3_id) {
             case HNS3_RX_L3_IPV4:
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4NoOptions;
@@ -2250,6 +2708,16 @@ static VOID EvtRxQueueAdvance(
                 pktCsum->Layer4 = (UINT8)(csumRes.l4_eval & 0x3u);
             }
 
+            if (rx->RscExt.Enabled) {
+                NET_PACKET_RSC *pktRsc =
+                    NetExtensionGetPacketRsc(&rx->RscExt, pr->BeginIndex);
+                RtlZeroMemory(pktRsc, sizeof(*pktRsc));
+                if (validGroTcp) {
+                    pktRsc->TCP.CoalescedSegmentCount = groInfo.gro_count;
+                    pktRsc->TCP.DuplicateAckCount = 0u;
+                }
+            }
+
             if (rx->HashExt.Enabled) {
                 NET_PACKET_HASH *pktHash =
                     NetExtensionGetPacketHash(&rx->HashExt, pr->BeginIndex);
@@ -2276,58 +2744,59 @@ static VOID EvtRxQueueAdvance(
                     pktVlan->VlanIdentifier = (UINT16)(rxReportVid & 0x0FFFu);
                 }
             }
+
+            fr->BeginIndex = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)bdCount);
+            fr->NextIndex = fr->BeginIndex;
+            pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+            pr->NextIndex = pr->BeginIndex;
         } else {
+            // Invalid/filtered packet: return buffers straight to pool without consuming pr/fr.
             for (USHORT k = 0u; k < bdCount; k++) {
-                UINT32 fIdx = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)k);
-                UINT32 pIdx = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)k);
-                NET_FRAGMENT *dropFrag = NetRingGetFragmentAtIndex(fr, fIdx);
-                NET_PACKET *dropPkt = NetRingGetPacketAtIndex(pr, pIdx);
-                dropFrag->ValidLength = 0u;
-                dropFrag->Offset = 0u;
-                RtlZeroMemory(dropPkt, sizeof(*dropPkt));
-                dropPkt->FragmentIndex = fIdx;
-                dropPkt->FragmentCount = 1u;
-                dropPkt->Ignore = 1u;
+                if (pktBufs[k] != NULL) {
+                    InterlockedPushEntrySList(&pool->FreeList, &pktBufs[k]->ListEntry);
+                }
             }
             rx->DropUntilFe = foundFe ? FALSE : TRUE;
         }
-
-        fr->BeginIndex = NetRingAdvanceIndex(fr, fr->BeginIndex, (INT32)bdCount);
-        pr->BeginIndex = NetRingAdvanceIndex(pr, pr->BeginIndex, (INT32)bdCount);
-        rx->NextToClean = hns3_ring_advance(rx->NextToClean, bdCount, rx->DescCount);
-        rx->PostedCount = (USHORT)(rx->PostedCount - bdCount);
     }
 
-    // Case 3: Steady-state refill — post fresh fragments & ring incremental RX_RING_HEAD_REG.
-    ULONG refilled = 0u;
-    while (rx->PostedCount < rx->DescCount && fr->NextIndex != fr->EndIndex) {
-        UINT32 fIdx = fr->NextIndex;
-        const NET_FRAGMENT *frag = NetRingGetFragmentAtIndex(fr, fIdx);
-        if ((ULONG)frag->Capacity < (ULONG)rx->RxBufSize) {
-            A222LogError(
-                "RX queue %u: refill fragment capacity %llu < RxBufSize %u\n",
-                rx->TqpId,
-                (unsigned long long)frag->Capacity,
-                rx->RxBufSize
-            );
+    // Case 3: Steady-state refill — pop fresh buffers from pool & ring incremental RX_RING_HEAD_REG.
+    for (;;) {
+        ULONG refilled = 0u;
+        while (rx->PostedCount < rx->DescCount) {
+            PSLIST_ENTRY entry = InterlockedPopEntrySList(&pool->FreeList);
+            if (entry == NULL) {
+                break;
+            }
+            A222_RX_BUFFER *buf = CONTAINING_RECORD(entry, A222_RX_BUFFER, ListEntry);
+            rx->PostedBufs[rx->NextToUse] = buf;
+            A222PacketDesc *d = &tqp->RxDesc[rx->NextToUse];
+            d->addr = (UINT64)buf->Pa.QuadPart;
+            d->rx.BDBaseInfo = 0u;
+
+            rx->NextToUse = hns3_ring_advance(rx->NextToUse, 1u, rx->DescCount);
+            rx->PostedCount++;
+            refilled++;
+        }
+
+        if (refilled > 0u) {
+            KeMemoryBarrier();
+            // HNS3 RX_RING_HEAD_REG takes the incremental count of newly refilled RX BDs.
+            A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_HEAD_REG, refilled);
+        }
+
+        if (rx->PostedCount >= rx->DescCount) {
+            InterlockedExchange(&pool->RefillNeeded, 0);
             break;
         }
-        NET_FRAGMENT_LOGICAL_ADDRESS *la =
-            NetExtensionGetFragmentLogicalAddress(&rx->LogicalAddressExt, fIdx);
-        A222PacketDesc *d = &tqp->RxDesc[rx->NextToUse];
-        d->addr = la->LogicalAddress;
-        d->rx.BDBaseInfo = 0u;
 
-        rx->NextToUse = hns3_ring_advance(rx->NextToUse, 1u, rx->DescCount);
-        fr->NextIndex = NetRingIncrementIndex(fr, fIdx);
-        rx->PostedCount++;
-        refilled++;
-    }
-
-    if (refilled > 0u) {
+        // Pool ran dry while OS holds in-flight buffers; publish RefillNeeded then
+        // re-check FreeList to close the race with concurrent A222ReturnRxBuffer.
+        InterlockedExchange(&pool->RefillNeeded, 1);
         KeMemoryBarrier();
-        // HNS3 RX_RING_HEAD_REG takes the incremental count of newly refilled RX BDs.
-        A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_HEAD_REG, refilled);
+        if (QueryDepthSList(&pool->FreeList) == 0u) {
+            break;
+        }
     }
 }
 
@@ -2344,15 +2813,27 @@ static VOID EvtRxQueueSetNotificationEnabled(
         A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), TRUE);
         KeMemoryBarrier();
 
-        // Re-check RX descriptor ring after unmasking to close lost-IRQ races.
+        // Re-check RX descriptor ring and pool refill state after unmasking to close
+        // both lost-IRQ and lost-ReturnRxBuffer races (including deferred initial prime).
+        if (!rx->Primed && rx->BufferPool != NULL &&
+            QueryDepthSList(&rx->BufferPool->FreeList) >= rx->DescCount) {
+            A222RxQueueNotify(rx);
+            return;
+        }
+        if (rx->Primed && rx->PostedCount < rx->DescCount &&
+            rx->BufferPool != NULL && QueryDepthSList(&rx->BufferPool->FreeList) > 0u) {
+            A222RxQueueNotify(rx);
+            return;
+        }
+
         // Guard against packet/fragment ring exhaustion so we do not livelock when
-        // NetAdapterCx has fewer than bdCount free packet slots available.
+        // NetAdapterCx has fewer than bdCount free fragment slots available.
         if (rx->Primed && rx->PostedCount > 0u && adapter->TQPs != NULL) {
             A222TQP *tqp = &adapter->TQPs[rx->TqpId];
             const NET_RING *pr = NetRingCollectionGetPacketRing(rx->Rings);
             const NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
             UINT32 availPkts = NetRingGetRangeCount(pr, pr->BeginIndex, pr->EndIndex);
-            UINT32 availFrags = NetRingGetRangeCount(fr, fr->BeginIndex, fr->NextIndex);
+            UINT32 availFrags = NetRingGetRangeCount(fr, fr->BeginIndex, fr->EndIndex);
 
             if (availPkts > 0u && availFrags > 0u) {
                 USHORT maxScan = (rx->PostedCount < A222_MAX_RX_BD_PER_PKT)
@@ -2369,7 +2850,7 @@ static VOID EvtRxQueueSetNotificationEnabled(
                     }
                     bdCount++;
                     if (hns3_rx_bd_is_fe(bdInfo) || (k + 1u == A222_MAX_RX_BD_PER_PKT)) {
-                        if (availPkts >= (UINT32)bdCount && availFrags >= (UINT32)bdCount) {
+                        if (availPkts >= 1u && availFrags >= (UINT32)bdCount) {
                             ready = TRUE;
                         }
                         break;
@@ -2400,11 +2881,12 @@ static VOID EvtRxQueueCancel(
 
     InterlockedExchange(&rx->NotificationArmed, 0);
 
-    // Stop HW DMA before returning posted RX buffers to NetAdapterCx; preserve
+    // Stop HW DMA before reclaiming posted RX buffers back to driver pool; preserve
     // any deferred TX doorbell if the peer TX queue is still started.
     A222DisableSharedTqpRing(rx->Adapter, rx->TqpId, FALSE);
+    A222ReclaimPostedRxBuffers(rx);
 
-    // Mark all remaining packet slots as ignored and return all fragments.
+    // Mark all remaining packet slots as ignored and advance packet/fragment rings.
     while (pr->BeginIndex != pr->EndIndex) {
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->BeginIndex);
         RtlZeroMemory(pkt, sizeof(*pkt));
@@ -2539,6 +3021,22 @@ static VOID EvtRxQueueCleanup(
             rx->Adapter->RxQueues[rx->TqpId] = NULL;
         }
         KeReleaseSpinLock(&rx->Adapter->RingStateLock, oldIrql);
+    }
+
+    A222ReclaimPostedRxBuffers(rx);
+
+    A222_RX_BUFFER_POOL *pool = rx->BufferPool;
+    rx->BufferPool = NULL;
+    if (pool != NULL) {
+        A222_ADAPTER *adapter = pool->Adapter;
+        InterlockedExchange(&pool->RefillNeeded, 0);
+        // Mark retired BEFORE dropping queue reference; pool is already tracked on
+        // adapter->RxPools and will be freed strictly at PASSIVE_LEVEL by the reaper
+        // work item or ReleaseHardware (never calling FreeCommonBuffer at DISPATCH_LEVEL).
+        InterlockedExchange(&pool->Retired, 1);
+        if (InterlockedDecrement(&pool->RefCount) == 0) {
+            A222ScheduleRxPoolReap(adapter);
+        }
     }
 }
 

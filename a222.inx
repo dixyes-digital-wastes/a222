@@ -125,6 +125,18 @@ HKR, Ndi\params\*LsoV2IPv6,                    type,      0, "enum"
 HKR, Ndi\params\*LsoV2IPv6\enum,               "0",       0, %Disabled%
 HKR, Ndi\params\*LsoV2IPv6\enum,               "1",       0, %Enabled%
 
+HKR, Ndi\params\*RscIPv4,                      ParamDesc, 0, %RscIPv4%
+HKR, Ndi\params\*RscIPv4,                      default,   0, "1"
+HKR, Ndi\params\*RscIPv4,                      type,      0, "enum"
+HKR, Ndi\params\*RscIPv4\enum,                 "0",       0, %Disabled%
+HKR, Ndi\params\*RscIPv4\enum,                 "1",       0, %Enabled%
+
+HKR, Ndi\params\*RscIPv6,                      ParamDesc, 0, %RscIPv6%
+HKR, Ndi\params\*RscIPv6,                      default,   0, "1"
+HKR, Ndi\params\*RscIPv6,                      type,      0, "enum"
+HKR, Ndi\params\*RscIPv6\enum,                 "0",       0, %Disabled%
+HKR, Ndi\params\*RscIPv6\enum,                 "1",       0, %Enabled%
+
 HKR, Ndi\params\*PriorityVLANTag,              ParamDesc, 0, %PriorityVLANTag%
 HKR, Ndi\params\*PriorityVLANTag,              default,   0, "3"
 HKR, Ndi\params\*PriorityVLANTag,              type,      0, "enum"
@@ -205,6 +217,8 @@ UDPChksumOffv4 = "UDP Checksum Offload (IPv4)"
 UDPChksumOffv6 = "UDP Checksum Offload (IPv6)"
 LsoV2IPv4 = "Large Send Offload V2 (IPv4)"
 LsoV2IPv6 = "Large Send Offload V2 (IPv6)"
+RscIPv4 = "Recv Segment Coalescing (IPv4)"
+RscIPv6 = "Recv Segment Coalescing (IPv6)"
 PriorityVLANTag = "Priority & VLAN"
 PrioVlanDisabled = "Priority & VLAN Disabled"
 PrioEnabled = "Priority Enabled"

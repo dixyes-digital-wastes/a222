@@ -20,6 +20,7 @@ static EVT_NET_ADAPTER_SET_RECEIVE_FILTER EvtSetReceiveFilter;
 static EVT_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM EvtAdapterOffloadSetTxChecksum;
 static EVT_NET_ADAPTER_OFFLOAD_SET_RX_CHECKSUM EvtAdapterOffloadSetRxChecksum;
 static EVT_NET_ADAPTER_OFFLOAD_SET_GSO EvtAdapterOffloadSetGso;
+static EVT_NET_ADAPTER_OFFLOAD_SET_RSC EvtAdapterOffloadSetRsc;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_ENABLE EvtAdapterReceiveScalingEnable;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_DISABLE EvtAdapterReceiveScalingDisable;
 static EVT_NET_ADAPTER_RECEIVE_SCALING_SET_HASH_SECRET_KEY EvtAdapterReceiveScalingSetHashSecretKey;
@@ -35,6 +36,7 @@ InitializeAdapterContext(
 
     adapter->NetAdapter = netAdapter;
     adapter->WdfDevice = device;
+    InitializeListHead(&adapter->RxPools);
     KeInitializeSpinLock(&adapter->RingStateLock);
     KeInitializeMutex(&adapter->MacStateLock, 0u);
 
@@ -154,6 +156,30 @@ static VOID EvtAdapterOffloadSetTxChecksum(
     );
 }
 
+static VOID A222UpdateHwGroState(
+    _In_ A222_ADAPTER *adapter
+) {
+    BOOLEAN rscV4 = ReadBooleanNoFence(&adapter->RxRscIPv4Enabled);
+    BOOLEAN rscV6 = ReadBooleanNoFence(&adapter->RxRscIPv6Enabled);
+    BOOLEAN csumV4 = ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled);
+    BOOLEAN csumTcp = ReadBooleanNoFence(&adapter->RxCsumTcpEnabled);
+
+    // HNS3 v2 0x0C10 has a single global gro_en bit covering both IPv4 and IPv6,
+    // and HW GRO leaves the merged TCP checksum stale (requiring RX IPv4+TCP
+    // checksum offload so tcpip.sys accepts HW-validated coalesced segments).
+    BOOLEAN wantHwGro = (rscV4 && rscV6 && csumV4 && csumTcp) ? TRUE : FALSE;
+    if (wantHwGro != adapter->HwGroEnabled) {
+        NTSTATUS status = A222SetHwGro(adapter, wantHwGro);
+        if (!NT_SUCCESS(status)) {
+            A222LogError(
+                "A222UpdateHwGroState: A222SetHwGro(%u) failed: 0x%08lx\n",
+                wantHwGro ? 1u : 0u,
+                status
+            );
+        }
+    }
+}
+
 _Use_decl_annotations_
 static VOID EvtAdapterOffloadSetRxChecksum(
     NETADAPTER netAdapter,
@@ -168,11 +194,14 @@ static VOID EvtAdapterOffloadSetRxChecksum(
     WriteBooleanNoFence(&adapter->RxCsumTcpEnabled, tcp);
     WriteBooleanNoFence(&adapter->RxCsumUdpEnabled, udp);
 
+    A222UpdateHwGroState(adapter);
+
     A222LogInfo(
-        "RX checksum offload updated: IPv4=%u TCP=%u UDP=%u\n",
+        "RX checksum offload updated: IPv4=%u TCP=%u UDP=%u (HW GRO=%u)\n",
         ipv4 ? 1u : 0u,
         tcp ? 1u : 0u,
-        udp ? 1u : 0u
+        udp ? 1u : 0u,
+        adapter->HwGroEnabled ? 1u : 0u
     );
 }
 
@@ -192,6 +221,28 @@ static VOID EvtAdapterOffloadSetGso(
         "GSO offload updated: LSOv4=%u LSOv6=%u\n",
         lsoV4 ? 1u : 0u,
         lsoV6 ? 1u : 0u
+    );
+}
+
+_Use_decl_annotations_
+static VOID EvtAdapterOffloadSetRsc(
+    NETADAPTER netAdapter,
+    NETOFFLOAD offload
+) {
+    A222_ADAPTER *adapter = A222GetAdapterContext(netAdapter);
+    BOOLEAN rscV4 = NetOffloadIsTcpRscIPv4Enabled(offload);
+    BOOLEAN rscV6 = NetOffloadIsTcpRscIPv6Enabled(offload);
+
+    WriteBooleanNoFence(&adapter->RxRscIPv4Enabled, rscV4);
+    WriteBooleanNoFence(&adapter->RxRscIPv6Enabled, rscV6);
+
+    A222UpdateHwGroState(adapter);
+
+    A222LogInfo(
+        "RSC offload updated: IPv4=%u IPv6=%u -> HW GRO=%u\n",
+        rscV4 ? 1u : 0u,
+        rscV6 ? 1u : 0u,
+        adapter->HwGroEnabled ? 1u : 0u
     );
 }
 
@@ -574,6 +625,18 @@ NTSTATUS AdapterStart(
         gsoCaps.Layer4HeaderOffsetLimit = 420u;
         NetAdapterOffloadSetGsoCapabilities(adapter->NetAdapter, &gsoCaps);
 
+        // setup RSC (HW GRO) offload capabilities
+        NET_ADAPTER_OFFLOAD_RSC_CAPABILITIES rscCaps;
+        NET_ADAPTER_OFFLOAD_RSC_CAPABILITIES_INIT(
+            &rscCaps,
+            NetAdapterOffloadLayer3FlagIPv4NoOptions |
+                NetAdapterOffloadLayer3FlagIPv6NoExtensions,
+            NetAdapterOffloadLayer4FlagTcpNoOptions,
+            EvtAdapterOffloadSetRsc
+        );
+        rscCaps.TcpTimestampOption = FALSE;
+        NetAdapterOffloadSetRscCapabilities(adapter->NetAdapter, &rscCaps);
+
         // setup IEEE 802.1Q VLAN and 802.1p priority tagging offload capabilities
         NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_FLAGS tagFlags = (NET_ADAPTER_OFFLOAD_IEEE8021Q_TAG_FLAGS)0;
         if (adapter->PriorityTaggingEnabled) {
@@ -628,23 +691,16 @@ NTSTATUS AdapterStart(
         txCapabilities.FragmentRingNumberOfElementsHint = 1024;
         txCapabilities.MaximumNumberOfFragments = A222_MAX_TSO_BD_NUM;
 
-        NET_ADAPTER_DMA_CAPABILITIES rxDmaCapabilities;
-        NET_ADAPTER_DMA_CAPABILITIES_INIT(&rxDmaCapabilities, adapter->DmaEnabler);
-        // Hi1620/HNS3 DMA is hardware cache-coherent; explicitly enable cached RX
-        // buffers so ARM64 HAL does not fall back to Normal-NC (which caps RX at ~1.2 Gbps/core).
-        rxDmaCapabilities.CacheEnabled = WdfTrue;
-
-        // Ensure NetAdapterCx allocates fragments >= HW RX BD buffer size (2KB or 4KB)
-        // and >= max Ethernet frame size to prevent RX DMA overrun.
+        // Use driver-managed cached DMA RX buffer pools + driver-managed attachment so
+        // multi-BD jumbo and 64KB HW GRO/RSC packets attach zero-copy (FragmentCount = bdCount).
         NET_ADAPTER_RX_CAPABILITIES rxCapabilities;
-        NET_ADAPTER_RX_CAPABILITIES_INIT_SYSTEM_MANAGED_DMA(
+        NET_ADAPTER_RX_CAPABILITIES_INIT_DRIVER_MANAGED(
             &rxCapabilities,
-            &rxDmaCapabilities,
+            A222ReturnRxBuffer,
             rxMaxFrame,
             adapter->ActiveQueueCount);
 
-        rxCapabilities.FragmentBufferAlignment = 8;
-        rxCapabilities.FragmentRingNumberOfElementsHint = 1024;
+        rxCapabilities.FragmentRingNumberOfElementsHint = (mtuSize > 4096u) ? 1024u : 2048u;
 
         NetAdapterSetDataPathCapabilities(adapter->NetAdapter, &txCapabilities, &rxCapabilities);
     }

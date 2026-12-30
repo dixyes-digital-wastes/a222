@@ -6,6 +6,7 @@
 #include "trace.h"
 #include "interrupt.h"
 #include "hw_init.h"
+#include "queue.h"
 #include "ring.h"
 #include "a222_magics.h"
 
@@ -615,6 +616,12 @@ static NTSTATUS InitializeHardware(
         goto out;
     }
 
+    status = A222CreateRxPoolReapWorkItem(adapter);
+    if (!NT_SUCCESS(status)) {
+        A222LogError("A222CreateRxPoolReapWorkItem failed: 0x%08lx\n", status);
+        goto out;
+    }
+
     status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
         A222LogError("A222InitHardwarePf failed: 0x%08lx\n", status);
@@ -698,6 +705,12 @@ static NTSTATUS ReleaseHardware(
     } else if (adapter->ConfRegBase != NULL) {
         StopCommandQueue(adapter);
     }
+
+    // Flush and delete async RX pool reaper, then wait for all driver-managed RX
+    // buffer pools to be freed at PASSIVE_LEVEL before deleting DmaEnabler.
+    A222DeleteRxPoolReapWorkItem(adapter);
+    A222ReapRetiredRxPools(adapter, TRUE);
+
     {
         WDFDMAENABLER dmaEnabler = (WDFDMAENABLER)InterlockedExchangePointer(
             (PVOID volatile *)&adapter->DmaEnabler,
@@ -744,6 +757,9 @@ static NTSTATUS ReleaseHardware(
     adapter->VlanTaggingEnabled = FALSE;
     adapter->RxVlanStripEnabled = FALSE;
     adapter->StaticVlanId = 0u;
+    WriteBooleanNoFence(&adapter->RxRscIPv4Enabled, FALSE);
+    WriteBooleanNoFence(&adapter->RxRscIPv6Enabled, FALSE);
+    adapter->HwGroEnabled = FALSE;
 
     return status;
 }
