@@ -31,11 +31,13 @@
     <ClCompile Include="device.c" />
     <ClCompile Include="hw_init.c" />
     <ClCompile Include="interrupt.c" />
+    <ClCompile Include="ioctl.c" />
     <ClCompile Include="power.c" />
     <ClCompile Include="queue.c" />
     <ClCompile Include="ring.c" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="a222_ioctl.h" />
     <ClInclude Include="a222_magics.h" />
     <ClInclude Include="adapter.h" />
     <ClInclude Include="command.h" />
@@ -44,6 +46,7 @@
     <ClInclude Include="hns3_proto.h" />
     <ClInclude Include="hw_init.h" />
     <ClInclude Include="interrupt.h" />
+    <ClInclude Include="ioctl.h" />
     <ClInclude Include="power.h" />
     <ClInclude Include="precomp.h" />
     <ClInclude Include="queue.h" />

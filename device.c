@@ -246,6 +246,7 @@ static NTSTATUS InitializeHardware(
             status = STATUS_INVALID_PARAMETER;
             goto out;
         }
+        adapter->PciDeviceId = pciHeader.DeviceID;
         switch (pciHeader.DeviceID) {
             case A222_PCI_DEVICE_ID_GE:
                 adapter->DcbSupported = FALSE;
@@ -544,6 +545,7 @@ static NTSTATUS InitializeHardware(
             TraceLoggingHexUInt8(adapter->Config.VLANFilteringCapability, "VLANFilteringCapability")
         );
         adapter->CurrentAddress = adapter->Config.MACAddress;
+        adapter->PhyAddress = adapter->Config.PhyAddress;
 
         // Compute power-of-2 ActiveQueueCount bounded by TQPNum, PFRSSSizeMax,
         // A222_MAX_QUEUES, and available data MSI-X vectors (ActiveInterruptCount - 1).
@@ -622,6 +624,10 @@ static NTSTATUS InitializeHardware(
         goto out;
     }
 
+    // Read INF tuning parameters before PF HW init so MAC/buffer/pause/PHY/VLAN/GL
+    // are programmed in one pass and preserved across D3->D0 resume.
+    A222ReadRegistryConfig(adapter);
+
     status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
         A222LogError("A222InitHardwarePf failed: 0x%08lx\n", status);
@@ -697,6 +703,10 @@ static NTSTATUS ReleaseHardware(
     A222DeleteResetWorkItem(adapter);
     A222StopLinkMonitor(adapter);
 
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+    adapter->HardwareInitialized = FALSE;
+    adapter->InD0 = FALSE;
+
     if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
         if (!adapter->Suspended && InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
             (VOID)A222SetMacMode(adapter, FALSE);
@@ -705,6 +715,7 @@ static NTSTATUS ReleaseHardware(
     } else if (adapter->ConfRegBase != NULL) {
         StopCommandQueue(adapter);
     }
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
 
     // Flush and delete async RX pool reaper, then wait for all driver-managed RX
     // buffer pools to be freed at PASSIVE_LEVEL before deleting DmaEnabler.
@@ -760,6 +771,29 @@ static NTSTATUS ReleaseHardware(
     WriteBooleanNoFence(&adapter->RxRscIPv4Enabled, FALSE);
     WriteBooleanNoFence(&adapter->RxRscIPv6Enabled, FALSE);
     adapter->HwGroEnabled = FALSE;
+    adapter->RegistryConfigRead = FALSE;
+    adapter->OverrideAddress = FALSE;
+    adapter->FiberSpeedForced = FALSE;
+    adapter->SfpActiveSpeed = 0u;
+    adapter->SfpSpeedAbility = 0u;
+    adapter->SfpModuleType = 0u;
+    adapter->SfpActiveFec = 0u;
+    adapter->SfpFecAbility = 0u;
+    adapter->SfpAutoneg = 0u;
+    adapter->SfpAutonegAbility = 0u;
+    adapter->SfpLaneNum = 0u;
+    adapter->SfpInfoLogged = FALSE;
+    RtlZeroMemory(adapter->MacStats, sizeof(adapter->MacStats));
+    RtlZeroMemory(adapter->TqpTxHwPkts, sizeof(adapter->TqpTxHwPkts));
+    RtlZeroMemory(adapter->TqpRxHwPkts, sizeof(adapter->TqpRxHwPkts));
+    adapter->MacStatsCount = 0u;
+    adapter->UseLegacyMacStats = FALSE;
+    adapter->StatsPollTick = 0u;
+    adapter->LastHwStatsRefresh100ns = 0ULL;
+    adapter->SfpEepromCacheLen = 0u;
+    adapter->SfpEepromCachePresent = FALSE;
+    adapter->LastSfpEepromRead100ns = 0ULL;
+    adapter->PhyAutonegEnabled = FALSE;
 
     return status;
 }

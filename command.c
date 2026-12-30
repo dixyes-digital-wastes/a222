@@ -190,6 +190,7 @@ NTSTATUS ExecuteCommandsSyncEx(
 
     USHORT oldNextToUse = cmdQueue->nextToUse;
     USHORT newNextToUse = oldNextToUse;
+    USHORT reqOpcode = cmdDesc[0].opcode;
     BOOLEAN isChained = (cmdCount > 1 && (cmdDesc[0].flags & A222_CMD_FLAG_NEXT) != 0) ? TRUE : FALSE;
 
     if (!hns3_csq_copy_in(
@@ -270,12 +271,18 @@ NTSTATUS ExecuteCommandsSyncEx(
     }
 
     USHORT errIdx = 0;
-    USHORT fwRet = hns3_csq_check_retval(
-        (const hns3_cmd_desc_t *)cmdDesc,
-        cmdCount,
-        isChained ? HNS3_TRUE : HNS3_FALSE,
-        &errIdx
-    );
+    USHORT fwRet = 0;
+    if (hns3_csq_is_special_opcode(reqOpcode)) {
+        fwRet = cmdDesc[0].ret;
+        errIdx = 0u;
+    } else {
+        fwRet = hns3_csq_check_retval(
+            (const hns3_cmd_desc_t *)cmdDesc,
+            cmdCount,
+            isChained ? HNS3_TRUE : HNS3_FALSE,
+            &errIdx
+        );
+    }
     if (outFwRet != NULL) {
         *outFwRet = fwRet;
     }
@@ -306,6 +313,155 @@ NTSTATUS ExecuteCommandsSyncEx(
 out:
     KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
     TraceExitResult(status);
+    return status;
+}
+
+_Use_decl_annotations_
+NTSTATUS ExecuteCommandsPassiveSyncEx(
+    A222_ADAPTER *adapter,
+    A222CmdQueue *cmdQueue,
+    A222CmdDesc *cmdDesc,
+    USHORT cmdCount,
+    ULONG msTimeout,
+    BOOLEAN allowNotSupported,
+    USHORT *outFwRet
+) {
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+
+    NTSTATUS status = STATUS_SUCCESS;
+    KIRQL oldIrql;
+    if (outFwRet != NULL) {
+        *outFwRet = 0u;
+    }
+    if (cmdCount == 0u || cmdCount > A222_CMQ_DESC_NUM) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (msTimeout == 0u) {
+        msTimeout = 30u;
+    }
+
+    USHORT reqOpcode = cmdDesc[0].opcode;
+    BOOLEAN isChained = (cmdCount > 1u && (cmdDesc[0].flags & A222_CMD_FLAG_NEXT) != 0u) ? TRUE : FALSE;
+    USHORT oldNextToUse = 0u;
+    USHORT newNextToUse = 0u;
+    BOOLEAN commandDone = FALSE;
+
+    KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
+    if (cmdQueue->queue == NULL ||
+        adapter->ConfRegBase == NULL ||
+        InterlockedCompareExchange(&cmdQueue->disabled, 0, 0) != 0) {
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    oldNextToUse = cmdQueue->nextToUse;
+    if (!hns3_csq_copy_in(
+            (hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (const hns3_cmd_desc_t *)cmdDesc,
+            cmdCount,
+            &newNextToUse)) {
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    KeMemoryBarrier();
+    A222WriteReg(adapter, A222_CSQ_TAIL_REG, newNextToUse);
+    cmdQueue->nextToUse = newNextToUse;
+
+    // Fast path: spin briefly (<= 100 us) while holding CSQ.lock so IMP-cached
+    // commands return immediately without sleeping.
+    for (ULONG us = 0u; us < 100u; us += 5u) {
+        if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
+            commandDone = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(5u);
+    }
+
+    if (!commandDone) {
+        // Release CSQ spinlock and sleep-poll at PASSIVE_LEVEL so slow I2C/SFP
+        // transactions never stall DISPATCH_LEVEL cores or DPCs.
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+
+        LARGE_INTEGER delay1ms;
+        delay1ms.QuadPart = -10000LL; // 1ms relative
+        for (ULONG ms = 0u; ms < msTimeout; ms++) {
+            KeDelayExecutionThread(KernelMode, FALSE, &delay1ms);
+
+            KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
+            if (cmdQueue->queue == NULL ||
+                adapter->ConfRegBase == NULL ||
+                InterlockedCompareExchange(&cmdQueue->disabled, 0, 0) != 0) {
+                KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+                return STATUS_DEVICE_NOT_READY;
+            }
+            ULONG hwHead = A222ReadReg(adapter, A222_CSQ_HEAD_REG);
+            USHORT curNtu = cmdQueue->nextToUse;
+            if (hns3_csq_slot_completed(
+                    oldNextToUse,
+                    cmdCount,
+                    (USHORT)(hwHead & 0xFFFFu),
+                    curNtu,
+                    A222_CMQ_DESC_NUM)) {
+                commandDone = TRUE;
+                break; // Keep CSQ.lock held for copy_out below.
+            }
+            KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        }
+
+        if (!commandDone) {
+            ULONG head = (adapter->ConfRegBase != NULL)
+                ? A222ReadReg(adapter, A222_CSQ_HEAD_REG) : 0u;
+            A222LogError(
+                "CSQ passive timeout: opcode=0x%04x count=%u head=%lu tail=%u timeout=%lu ms\n",
+                reqOpcode, cmdCount, head, newNextToUse, msTimeout
+            );
+            return STATUS_TIMEOUT;
+        }
+    }
+
+    // CSQ.lock is held here.
+    KeMemoryBarrier();
+    if (!hns3_csq_copy_out(
+            (const hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (hns3_cmd_desc_t *)cmdDesc,
+            cmdCount)) {
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        return STATUS_INVALID_PARAMETER;
+    }
+    KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+
+    USHORT errIdx = 0u;
+    USHORT fwRet = 0u;
+    if (hns3_csq_is_special_opcode(reqOpcode)) {
+        fwRet = cmdDesc[0].ret;
+        errIdx = 0u;
+    } else {
+        fwRet = hns3_csq_check_retval(
+            (const hns3_cmd_desc_t *)cmdDesc,
+            cmdCount,
+            isChained ? HNS3_TRUE : HNS3_FALSE,
+            &errIdx
+        );
+    }
+    if (outFwRet != NULL) {
+        *outFwRet = fwRet;
+    }
+    if (fwRet != 0u) {
+        if (allowNotSupported && fwRet == A222_CMD_RET_NOT_SUPPORTED) {
+            return STATUS_SUCCESS;
+        }
+        USHORT errOpcode = (errIdx < cmdCount) ? cmdDesc[errIdx].opcode : reqOpcode;
+        A222LogError(
+            "CSQ passive firmware error: opcode=0x%04x idx=%u/%u ret=0x%04x\n",
+            errOpcode, errIdx, cmdCount, fwRet
+        );
+        status = STATUS_DEVICE_PROTOCOL_ERROR;
+    }
     return status;
 }
 

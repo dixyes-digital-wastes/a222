@@ -407,6 +407,219 @@ static inline ULONG64 GetMaxSpeedBps(
     return hns3_max_speed_bps(adapter->Config.SpeedAbility);
 }
 
+_Use_decl_annotations_
+VOID A222ReadRegistryConfig(
+    A222_ADAPTER *adapter
+) {
+    // Establish safe defaults before querying registry.
+    adapter->ConfiguredMtu = A222_DEFAULT_MTU;
+    adapter->MtuSize = A222_DEFAULT_MTU;
+    adapter->RxBufSize = A222_RX_BUF_SIZE_2K;
+    adapter->RxBdLenType = A222_BD_SIZE_2048_TYPE;
+    adapter->PriorityTaggingEnabled = TRUE;
+    adapter->VlanTaggingEnabled = TRUE;
+    adapter->RxVlanStripEnabled = TRUE;
+    adapter->StaticVlanId = 0u;
+    adapter->VlanConfigInitialized = TRUE;
+    adapter->ConfiguredFlowControl = HNS3_FLOW_CTRL_RX_TX;
+    adapter->ConfiguredTxPause = TRUE;
+    adapter->ConfiguredRxPause = TRUE;
+    adapter->IntModerationEnabled = TRUE;
+    adapter->IntModerationRate = HNS3_ITR_MINIMAL;
+    adapter->IntGlRegVal = A222_INT_GL_50K_REG_VAL;
+    adapter->ConfiguredSpeedDuplex = HNS3_SPEED_DUPLEX_AUTO;
+    adapter->FiberSpeedForced = FALSE;
+    adapter->CurrentAddress = adapter->Config.MACAddress;
+    adapter->OverrideAddress = FALSE;
+
+    NETCONFIGURATION config = NULL;
+    NTSTATUS cfgStatus = NetAdapterOpenConfiguration(
+        adapter->NetAdapter,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &config
+    );
+    if (!NT_SUCCESS(cfgStatus)) {
+        adapter->RegistryConfigRead = TRUE;
+        A222LogInfo(
+            "A222ReadRegistryConfig: NetAdapterOpenConfiguration failed: 0x%08lx (using defaults)\n",
+            cfgStatus
+        );
+        return;
+    }
+
+    // NetworkAddress (optional locally administered unicast MAC override)
+    NET_ADAPTER_LINK_LAYER_ADDRESS overrideAddr = { 0 };
+    if (NT_SUCCESS(NetConfigurationQueryLinkLayerAddress(config, &overrideAddr))) {
+        if (overrideAddr.Length == 6u &&
+            hns3_mac_addr_is_valid_unicast(overrideAddr.Address)) {
+            adapter->CurrentAddress = overrideAddr;
+            adapter->OverrideAddress = TRUE;
+            A222LogInfo(
+                "Registry NetworkAddress override: %02x:%02x:%02x:%02x:%02x:%02x\n",
+                overrideAddr.Address[0], overrideAddr.Address[1], overrideAddr.Address[2],
+                overrideAddr.Address[3], overrideAddr.Address[4], overrideAddr.Address[5]
+            );
+        } else {
+            A222LogError("Registry NetworkAddress invalid (zero or multicast), ignoring\n");
+        }
+    }
+
+    // *JumboPacket
+    DECLARE_CONST_UNICODE_STRING(jumboPacketName, L"*JumboPacket");
+    ULONG jumboPacket = 0u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &jumboPacketName,
+            &jumboPacket))) {
+        if (jumboPacket >= (A222_DEFAULT_MTU + ETH_LENGTH_OF_HEADER)) {
+            ULONG mtu = jumboPacket - ETH_LENGTH_OF_HEADER;
+            if (mtu < A222_DEFAULT_MTU) {
+                mtu = A222_DEFAULT_MTU;
+            }
+            if (mtu > A222_MAX_JUMBO_MTU) {
+                mtu = A222_MAX_JUMBO_MTU;
+            }
+            hns3_pkt_buf_cfg_t validateCfg;
+            if (hns3_calc_pkt_buf(
+                    adapter->PktBufSize,
+                    adapter->TxBufSize,
+                    adapter->DvBufSize,
+                    hns3_mtu_to_mps(mtu),
+                    adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
+                    &validateCfg)) {
+                adapter->ConfiguredMtu = mtu;
+                adapter->MtuSize = mtu;
+                adapter->RxBufSize = (USHORT)((mtu + ETH_LENGTH_OF_HEADER > A222_RX_BUF_SIZE_2K) ?
+                    A222_RX_BUF_SIZE_4K : A222_RX_BUF_SIZE_2K);
+                adapter->RxBdLenType = (adapter->RxBufSize == A222_RX_BUF_SIZE_4K) ?
+                    A222_BD_SIZE_4096_TYPE : A222_BD_SIZE_2048_TYPE;
+            } else {
+                A222LogError("Registry *JumboPacket MTU=%lu unsupported by HW packet buffers; keeping 1500\n", mtu);
+            }
+        }
+    }
+
+    // *RSS
+    DECLARE_CONST_UNICODE_STRING(rssName, L"*RSS");
+    ULONG rssCfg = 1u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &rssName,
+            &rssCfg))) {
+        if (rssCfg == 0u) {
+            adapter->RssSupported = FALSE;
+            adapter->ActiveQueueCount = 1u;
+            A222LogInfo("Registry *RSS=0: forcing single queue\n");
+        }
+    }
+
+    // *PriorityVLANTag + VlanID
+    ULONG prioVlanCfg = 3u;
+    DECLARE_CONST_UNICODE_STRING(prioVlanName, L"*PriorityVLANTag");
+    ULONG queriedPrioVlan = 0u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &prioVlanName,
+            &queriedPrioVlan)) &&
+        queriedPrioVlan <= 3u) {
+        prioVlanCfg = queriedPrioVlan;
+    }
+    adapter->PriorityTaggingEnabled = ((prioVlanCfg & 1u) != 0u) ? TRUE : FALSE;
+    adapter->VlanTaggingEnabled = ((prioVlanCfg & 2u) != 0u) ? TRUE : FALSE;
+    adapter->RxVlanStripEnabled = (adapter->PriorityTaggingEnabled || adapter->VlanTaggingEnabled)
+        ? TRUE : FALSE;
+
+    USHORT staticVlanId = 0u;
+    DECLARE_CONST_UNICODE_STRING(vlanIdName, L"VlanID");
+    ULONG queriedVlanId = 0u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &vlanIdName,
+            &queriedVlanId)) &&
+        queriedVlanId <= HNS3_VLAN_MAX_VALID_VID) {
+        staticVlanId = (USHORT)queriedVlanId;
+    }
+    adapter->StaticVlanId = adapter->VlanTaggingEnabled ? staticVlanId : 0u;
+    adapter->VlanConfigInitialized = TRUE;
+
+    // *FlowControl (0=Disabled, 1=Tx, 2=Rx, 3=Rx&Tx)
+    DECLARE_CONST_UNICODE_STRING(flowCtrlName, L"*FlowControl");
+    ULONG flowCtrl = HNS3_FLOW_CTRL_RX_TX;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &flowCtrlName,
+            &flowCtrl)) &&
+        flowCtrl <= HNS3_FLOW_CTRL_RX_TX) {
+        adapter->ConfiguredFlowControl = flowCtrl;
+    }
+    hns3_bool_t txPause = HNS3_TRUE;
+    hns3_bool_t rxPause = HNS3_TRUE;
+    hns3_flow_control_decode(adapter->ConfiguredFlowControl, &txPause, &rxPause);
+    adapter->ConfiguredTxPause = txPause ? TRUE : FALSE;
+    adapter->ConfiguredRxPause = rxPause ? TRUE : FALSE;
+
+    // *InterruptModeration + ITR (v2 GL in 2us units)
+    DECLARE_CONST_UNICODE_STRING(intModName, L"*InterruptModeration");
+    ULONG intMod = 1u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &intModName,
+            &intMod))) {
+        adapter->IntModerationEnabled = (intMod != 0u) ? TRUE : FALSE;
+    }
+    DECLARE_CONST_UNICODE_STRING(itrName, L"ITR");
+    ULONG itr = HNS3_ITR_MINIMAL;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &itrName,
+            &itr)) &&
+        itr <= HNS3_ITR_EXTREME) {
+        adapter->IntModerationRate = itr;
+    }
+    adapter->IntGlRegVal = hns3_int_gl_reg_val_v2(
+        adapter->IntModerationEnabled ? HNS3_TRUE : HNS3_FALSE,
+        adapter->IntModerationRate
+    );
+
+    // *SpeedDuplex (0=Auto, 1..4=10/100 H/F, 6=1G Full, 7=10G Full)
+    DECLARE_CONST_UNICODE_STRING(speedDupName, L"*SpeedDuplex");
+    ULONG speedDup = HNS3_SPEED_DUPLEX_AUTO;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &speedDupName,
+            &speedDup))) {
+        adapter->ConfiguredSpeedDuplex = speedDup;
+    }
+
+    NetConfigurationClose(config);
+    adapter->RegistryConfigRead = TRUE;
+
+    A222LogInfo(
+        "Registry config: MTU=%lu FlowCtrl=%lu(tx=%u rx=%u) IntMod=%u ITR=%lu(GL=0x%lx/%luus) SpeedDup=%lu 8021Q=(prio=%u vlan=%u staticVid=%u) MacOverride=%u\n",
+        adapter->MtuSize,
+        adapter->ConfiguredFlowControl,
+        adapter->ConfiguredTxPause ? 1u : 0u,
+        adapter->ConfiguredRxPause ? 1u : 0u,
+        adapter->IntModerationEnabled ? 1u : 0u,
+        adapter->IntModerationRate,
+        adapter->IntGlRegVal,
+        adapter->IntGlRegVal * 2u,
+        adapter->ConfiguredSpeedDuplex,
+        adapter->PriorityTaggingEnabled ? 1u : 0u,
+        adapter->VlanTaggingEnabled ? 1u : 0u,
+        adapter->StaticVlanId,
+        adapter->OverrideAddress ? 1u : 0u
+    );
+}
+
 NTSTATUS AdapterStart(
     _In_ A222_ADAPTER *adapter
 ) {
@@ -416,6 +629,9 @@ NTSTATUS AdapterStart(
 
     NTSTATUS status = STATUS_SUCCESS;
 
+    if (!adapter->RegistryConfigRead) {
+        A222ReadRegistryConfig(adapter);
+    }
     if (adapter->MtuSize == 0u) {
         adapter->MtuSize = A222_DEFAULT_MTU;
         adapter->RxBufSize = A222_RX_BUF_SIZE_2K;
@@ -423,102 +639,6 @@ NTSTATUS AdapterStart(
     }
     if (adapter->ActiveQueueCount == 0u) {
         adapter->ActiveQueueCount = 1u;
-    }
-
-    // Read registry / INF configuration (*JumboPacket, *RSS). Non-fatal on failure.
-    {
-        NETCONFIGURATION config = NULL;
-        NTSTATUS cfgStatus = NetAdapterOpenConfiguration(
-            adapter->NetAdapter,
-            WDF_NO_OBJECT_ATTRIBUTES,
-            &config
-        );
-        if (NT_SUCCESS(cfgStatus)) {
-            DECLARE_CONST_UNICODE_STRING(jumboPacketName, L"*JumboPacket");
-            ULONG jumboPacket = 0u;
-            if (NT_SUCCESS(NetConfigurationQueryUlong(
-                    config,
-                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
-                    &jumboPacketName,
-                    &jumboPacket))) {
-                if (jumboPacket >= (A222_DEFAULT_MTU + ETH_LENGTH_OF_HEADER)) {
-                    ULONG mtu = jumboPacket - ETH_LENGTH_OF_HEADER;
-                    if (mtu < A222_DEFAULT_MTU) {
-                        mtu = A222_DEFAULT_MTU;
-                    }
-                    if (mtu > A222_MAX_JUMBO_MTU) {
-                        mtu = A222_MAX_JUMBO_MTU;
-                    }
-                    if (mtu != adapter->MtuSize) {
-                        NTSTATUS mtuStatus = A222SetMtu(adapter, mtu);
-                        if (!NT_SUCCESS(mtuStatus)) {
-                            A222LogError(
-                                "AdapterStart: A222SetMtu(%lu) failed: 0x%08lx (keeping default MTU %u)\n",
-                                mtu,
-                                mtuStatus,
-                                A222_DEFAULT_MTU
-                            );
-                            adapter->MtuSize = A222_DEFAULT_MTU;
-                            adapter->RxBufSize = A222_RX_BUF_SIZE_2K;
-                            adapter->RxBdLenType = A222_BD_SIZE_2048_TYPE;
-                        }
-                    }
-                }
-            }
-
-            DECLARE_CONST_UNICODE_STRING(rssName, L"*RSS");
-            ULONG rssCfg = 1u;
-            if (NT_SUCCESS(NetConfigurationQueryUlong(
-                    config,
-                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
-                    &rssName,
-                    &rssCfg))) {
-                if (rssCfg == 0u) {
-                    adapter->RssSupported = FALSE;
-                    adapter->ActiveQueueCount = 1u;
-                    A222LogInfo("AdapterStart: *RSS=0 in config, forcing single queue\n");
-                }
-            }
-
-            ULONG prioVlanCfg = 3u;
-            DECLARE_CONST_UNICODE_STRING(prioVlanName, L"*PriorityVLANTag");
-            ULONG queriedPrioVlan = 0u;
-            if (NT_SUCCESS(NetConfigurationQueryUlong(
-                    config,
-                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
-                    &prioVlanName,
-                    &queriedPrioVlan)) &&
-                queriedPrioVlan <= 3u) {
-                prioVlanCfg = queriedPrioVlan;
-            }
-            adapter->PriorityTaggingEnabled = ((prioVlanCfg & 1u) != 0u) ? TRUE : FALSE;
-            adapter->VlanTaggingEnabled = ((prioVlanCfg & 2u) != 0u) ? TRUE : FALSE;
-
-            USHORT staticVlanId = 0u;
-            DECLARE_CONST_UNICODE_STRING(vlanIdName, L"VlanID");
-            ULONG queriedVlanId = 0u;
-            if (NT_SUCCESS(NetConfigurationQueryUlong(
-                    config,
-                    NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
-                    &vlanIdName,
-                    &queriedVlanId)) &&
-                queriedVlanId <= HNS3_VLAN_MAX_VALID_VID) {
-                staticVlanId = (USHORT)queriedVlanId;
-            }
-            adapter->StaticVlanId = adapter->VlanTaggingEnabled ? staticVlanId : 0u;
-            adapter->VlanConfigInitialized = TRUE;
-
-            NetConfigurationClose(config);
-        } else {
-            adapter->PriorityTaggingEnabled = TRUE;
-            adapter->VlanTaggingEnabled = TRUE;
-            adapter->StaticVlanId = 0u;
-            adapter->VlanConfigInitialized = TRUE;
-            A222LogInfo(
-                "AdapterStart: NetAdapterOpenConfiguration failed: 0x%08lx (using defaults)\n",
-                cfgStatus
-            );
-        }
     }
 
     // Sync HW RX VLAN tag stripping (0x0F02) with *PriorityVLANTag setting.

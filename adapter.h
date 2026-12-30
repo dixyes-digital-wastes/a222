@@ -37,6 +37,7 @@ typedef struct _A222_ADAPTER
     A222Capability Capabilities; // immutable
     ULONG FirmwareVersion; // immutable
     ULONG HardwareRevision; // immutable
+    USHORT PciDeviceId; // immutable
     ULONG PktBufSize;
     ULONG TxBufSize;
     ULONG DvBufSize;
@@ -52,6 +53,7 @@ typedef struct _A222_ADAPTER
     BYTE PhyAddress;
     BOOLEAN LinkUp;
     BOOLEAN PhyLinkUp;
+    BOOLEAN PhyAutonegEnabled;
     BOOLEAN FullDuplex;
     BOOLEAN TxPauseEnabled;
     BOOLEAN RxPauseEnabled;
@@ -125,6 +127,44 @@ typedef struct _A222_ADAPTER
     BOOLEAN InD0;
     BOOLEAN Suspended;
 
+    // INF tuning parameters (read before PF init, preserved across D3->D0 resume)
+    BOOLEAN RegistryConfigRead;
+    ULONG ConfiguredMtu;
+    ULONG ConfiguredFlowControl;
+    BOOLEAN ConfiguredTxPause;
+    BOOLEAN ConfiguredRxPause;
+    BOOLEAN IntModerationEnabled;
+    ULONG IntModerationRate;
+    ULONG IntGlRegVal;
+    ULONG ConfiguredSpeedDuplex;
+    BOOLEAN FiberSpeedForced;
+
+    // Cached SFP active info (0x7104)
+    ULONG SfpActiveSpeed;
+    ULONG SfpSpeedAbility;
+    ULONG SfpModuleType;
+    BYTE SfpActiveFec;
+    BYTE SfpFecAbility;
+    BYTE SfpAutoneg;
+    BYTE SfpAutonegAbility;
+    BYTE SfpLaneNum;
+    BOOLEAN SfpInfoLogged;
+
+    // Cumulative HW MAC & TQP stats + diagnostic scratch/cache (protected by MacStateLock)
+    UINT64 MacStats[A222_MAC_STATS_MAX_NUM_V2];
+    UINT64 TqpTxHwPkts[A222_MAX_QUEUES];
+    UINT64 TqpRxHwPkts[A222_MAX_QUEUES];
+    A222CmdDesc MacStatsDescs[22];
+    ULONG MacStatsCount;
+    BOOLEAN UseLegacyMacStats;
+    ULONG StatsPollTick;
+    ULONGLONG LastHwStatsRefresh100ns;
+
+    BYTE SfpEepromCache[640];
+    USHORT SfpEepromCacheLen;
+    BOOLEAN SfpEepromCachePresent;
+    ULONGLONG LastSfpEepromRead100ns;
+
     // configuration
     NET_ADAPTER_LINK_LAYER_ADDRESS CurrentAddress;
     BOOLEAN OverrideAddress;
@@ -147,6 +187,10 @@ WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(A222_ADAPTER, A222GetAdapterContext);
 
 EVT_NET_ADAPTER_CREATE_TXQUEUE   EvtAdapterCreateTxQueue;
 EVT_NET_ADAPTER_CREATE_RXQUEUE   EvtAdapterCreateRxQueue;
+
+VOID A222ReadRegistryConfig(
+    _In_ A222_ADAPTER *adapter
+);
 
 NTSTATUS AdapterStart(
     _In_ A222_ADAPTER *adapter

@@ -7,6 +7,7 @@
 #include "power.h"
 #include "adapter.h"
 #include "interrupt.h"
+#include "ioctl.h"
 
 // d48b6e0c-c174-48fa-9570-bdfffbfa59e3
 TRACELOGGING_DEFINE_PROVIDER(
@@ -198,6 +199,16 @@ static NTSTATUS EvtDriverDeviceAdd(
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
             TraceLoggingString("Failed to initialize adapter context", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
+    status = A222CreateDiagInterface(wdfDevice);
+    if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(wdfDevice, "WdfDevice"),
+            TraceLoggingString("Failed to create diagnostic interface", "Error"),
             TraceLoggingNTStatus(status, "Status")
         );
         goto out;

@@ -185,6 +185,17 @@ NTSTATUS ExecuteCommandsSyncEx(
     _Out_opt_ USHORT *outFwRet
 );
 
+_IRQL_requires_(PASSIVE_LEVEL)
+NTSTATUS ExecuteCommandsPassiveSyncEx(
+    _In_ A222_ADAPTER *adapter,
+    _Inout_ A222CmdQueue *cmdQueue,
+    _Inout_updates_(cmdCount) A222CmdDesc *cmdDesc,
+    _In_ USHORT cmdCount,
+    _In_ ULONG msTimeout,
+    _In_ BOOLEAN allowNotSupported,
+    _Out_opt_ USHORT *outFwRet
+);
+
 _IRQL_requires_same_
 _IRQL_requires_max_(DISPATCH_LEVEL)
 NTSTATUS ExecuteCommandsSync(

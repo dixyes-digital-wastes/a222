@@ -153,6 +153,48 @@ HKR, Ndi\params\VlanID,                        max,       0, "4094"
 HKR, Ndi\params\VlanID,                        step,      0, "1"
 HKR, Ndi\params\VlanID,                        base,      0, "10"
 
+HKR, Ndi\params\*FlowControl,                  ParamDesc, 0, %FlowControl%
+HKR, Ndi\params\*FlowControl,                  default,   0, "3"
+HKR, Ndi\params\*FlowControl,                  type,      0, "enum"
+HKR, Ndi\params\*FlowControl\enum,             "0",       0, %Disabled%
+HKR, Ndi\params\*FlowControl\enum,             "1",       0, %TxEnabled%
+HKR, Ndi\params\*FlowControl\enum,             "2",       0, %RxEnabled%
+HKR, Ndi\params\*FlowControl\enum,             "3",       0, %RxTxEnabled%
+
+HKR, Ndi\params\*InterruptModeration,          ParamDesc, 0, %InterruptModeration%
+HKR, Ndi\params\*InterruptModeration,          default,   0, "1"
+HKR, Ndi\params\*InterruptModeration,          type,      0, "enum"
+HKR, Ndi\params\*InterruptModeration\enum,     "0",       0, %Disabled%
+HKR, Ndi\params\*InterruptModeration\enum,     "1",       0, %Enabled%
+
+HKR, Ndi\params\ITR,                           ParamDesc, 0, %InterruptModerationRate%
+HKR, Ndi\params\ITR,                           default,   0, "1"
+HKR, Ndi\params\ITR,                           type,      0, "enum"
+HKR, Ndi\params\ITR\enum,                      "0",       0, %ItrOff%
+HKR, Ndi\params\ITR\enum,                      "1",       0, %ItrMinimal%
+HKR, Ndi\params\ITR\enum,                      "2",       0, %ItrLow%
+HKR, Ndi\params\ITR\enum,                      "3",       0, %ItrMedium%
+HKR, Ndi\params\ITR\enum,                      "4",       0, %ItrHigh%
+HKR, Ndi\params\ITR\enum,                      "5",       0, %ItrExtreme%
+
+HKR, Ndi\params\*SpeedDuplex,                  ParamDesc, 0, %SpeedDuplex%
+HKR, Ndi\params\*SpeedDuplex,                  default,   0, "0"
+HKR, Ndi\params\*SpeedDuplex,                  type,      0, "enum"
+HKR, Ndi\params\*SpeedDuplex\enum,             "0",       0, %SpeedAuto%
+HKR, Ndi\params\*SpeedDuplex\enum,             "1",       0, %Speed10Half%
+HKR, Ndi\params\*SpeedDuplex\enum,             "2",       0, %Speed10Full%
+HKR, Ndi\params\*SpeedDuplex\enum,             "3",       0, %Speed100Half%
+HKR, Ndi\params\*SpeedDuplex\enum,             "4",       0, %Speed100Full%
+HKR, Ndi\params\*SpeedDuplex\enum,             "6",       0, %Speed1000Full%
+HKR, Ndi\params\*SpeedDuplex\enum,             "7",       0, %Speed10000Full%
+
+HKR, Ndi\params\NetworkAddress,                ParamDesc, 0, %NetworkAddress%
+HKR, Ndi\params\NetworkAddress,                default,   0, ""
+HKR, Ndi\params\NetworkAddress,                type,      0, "edit"
+HKR, Ndi\params\NetworkAddress,                LimitText, 0, "12"
+HKR, Ndi\params\NetworkAddress,                UpperCase, 0, "1"
+HKR, Ndi\params\NetworkAddress,                optional,  0, "1"
+
 [interrupt.reg]
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
@@ -225,3 +267,21 @@ PrioEnabled = "Priority Enabled"
 VlanEnabled = "VLAN Enabled"
 PrioVlanEnabled = "Priority & VLAN Enabled"
 VlanID = "VLAN ID"
+FlowControl = "Flow Control"
+InterruptModeration = "Interrupt Moderation"
+InterruptModerationRate = "Interrupt Moderation Rate"
+ItrOff = "Off"
+ItrMinimal = "Minimal (20 us)"
+ItrLow = "Low (50 us)"
+ItrMedium = "Medium (100 us)"
+ItrHigh = "High (124 us)"
+ItrExtreme = "Extreme (250 us)"
+SpeedDuplex = "Speed & Duplex"
+SpeedAuto = "Auto Negotiation"
+Speed10Half = "10 Mbps Half Duplex"
+Speed10Full = "10 Mbps Full Duplex"
+Speed100Half = "100 Mbps Half Duplex"
+Speed100Full = "100 Mbps Full Duplex"
+Speed1000Full = "1.0 Gbps Full Duplex"
+Speed10000Full = "10 Gbps Full Duplex"
+NetworkAddress = "Network Address"

@@ -40,3 +40,12 @@ VOID A222ScheduleResetRecovery(_In_ A222_ADAPTER *adapter);
 BOOLEAN A222WaitHwResetDone(_In_ A222_ADAPTER *adapter, _In_ ULONG timeoutMs);
 NTSTATUS A222SuspendHardware(_In_ A222_ADAPTER *adapter, _In_ BOOLEAN isFinalPowerDown);
 NTSTATUS A222ResumeHardware(_In_ A222_ADAPTER *adapter);
+
+NTSTATUS A222UpdateHwStatsLocked(_In_ A222_ADAPTER *adapter);
+NTSTATUS A222ReadSfpEepromLocked(
+    _In_ A222_ADAPTER *adapter,
+    _Out_writes_bytes_to_(bufCap, *outLen) BYTE *buf,
+    _In_ USHORT bufCap,
+    _Out_ BOOLEAN *present,
+    _Out_ USHORT *outLen
+);

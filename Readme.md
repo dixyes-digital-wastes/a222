@@ -48,7 +48,7 @@ cd tests && nmake /nologo /f Makefile.nmake test
 make -C tests test test-arm64
 ```
 
-Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p 和静态 `VlanID` 都可以在设备管理器的「高级」页里改。
+Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p、静态 `VlanID`、Flow Control、Interrupt Moderation / `ITR`、Speed & Duplex 和 `NetworkAddress` 都可以在设备管理器的「高级」页里改。
 
 ## 进度与路线图
 
@@ -57,12 +57,12 @@ Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1
 - **基础与多队列**：PF 初始化（CSQ / Packet Buffer / TC0 TM）、多向量 MSI-X + GL interrupt coalescing、最多 8 队列 RSS + multi-queue TX、shared TQP 启停与 RX parking 加固
 - **数据面与 offload**：driver-managed cached DMA zero-copy RX pool、IPv4/TCP/UDP TX/RX checksum offload（含 v2 UDP tunnel 端口 erratum 软件 fallback）、TCPv4/v6 LSOv2（含 8-BD 窗口 erratum bounce linearize）、HW GRO/RSC（`0x0C10`）、9K Jumbo 与 multi-BD RX
 - **过滤与 VLAN**：32 项 PF 硬件 multicast MAC 表（溢出自动 fallback 到 MC promisc）、IEEE 802.1Q VLAN / 802.1p tagging 与静态 `VlanID`
-- **介质与电源**：光口 SFP 速率查询、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复
+- **介质、电源与诊断**：光口 SFP 速率/EEPROM/SFF-8472 DDM、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复、硬件 MAC/TQP stats 与 WDF IOCTL 诊断工具 `tools/a222diag.exe`
 
 ### 还没做 / 后续计划
 
 - **RoCEv2（HIP08）**：Windows 11 24H2 的 NetAdapterCx 2.5 没开放内核 NDKPI，原路做不了原生 SMB Direct。打算先写一套框架无关的 HIP08 RoCEv2 核心，走 WDF IOCTL / 用户态 NDv2；后面真需要 SMB Direct 再套 NDIS 6.8x Miniport
-- **其他缺失特性**：SR-IOV VF 与 CRQ、多 TC / DCB / PFC、HW stats 上报、PTP 时间戳、MACSec、Wake-on-LAN、HNS3 v3（rev `0x30`）适配、Driver Verifier 长期压测
+- **其他缺失特性**：SR-IOV VF 与 CRQ、多 TC / DCB / PFC、RAS 硬件错误解码、PTP 时间戳、MACSec、Wake-on-LAN、HNS3 v3（rev `0x30`）适配、Driver Verifier 长期压测
 
 ## 文档
 

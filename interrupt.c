@@ -314,9 +314,10 @@ VOID A222ConfigureDataVector(
 
     // Mask vector before programming coalescing registers.
     A222WriteReg(adapter, base, 0u);
-    // GL0 (RX) and GL1 (TX): 20us in 2us units on V2; RL disabled; do not touch QL.
-    A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, A222_INT_GL_50K_REG_VAL);
-    A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, A222_INT_GL_50K_REG_VAL);
+    // GL0 (RX) and GL1 (TX): 2us units on V2 (0 disables); RL disabled; do not touch QL.
+    ULONG glVal = adapter->IntGlRegVal;
+    A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, glVal);
+    A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, glVal);
     A222WriteReg(adapter, base + A222_VECTOR_RL_OFFSET, 0u);
 }
 
