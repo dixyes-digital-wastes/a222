@@ -4,7 +4,7 @@
 #include "adapter.h"
 #include "command.h"
 #include "device.h"
-#include "hns3_proto.h"
+#include "a222_proto.h"
 #include "hw_init.h"
 #include "interrupt.h"
 #include "queue.h"
@@ -21,18 +21,18 @@
 #define A222_RX_POOL_TAG           'P22A'
 #define A222_RX_CHUNK_BYTES        65536u
 
-C_ASSERT(NetPacketRxChecksumEvaluationNotChecked == HNS3_CSUM_EVAL_NOT_CHECKED);
-C_ASSERT(NetPacketRxChecksumEvaluationValid == HNS3_CSUM_EVAL_VALID);
-C_ASSERT(NetPacketRxChecksumEvaluationInvalid == HNS3_CSUM_EVAL_INVALID);
-C_ASSERT(NetPacketHashProtocolTypeNone == HNS3_RSS_PROTO_NONE);
-C_ASSERT(NetPacketHashProtocolTypeIPv4 == HNS3_RSS_PROTO_IPV4);
-C_ASSERT(NetPacketHashProtocolTypeIPv4Options == HNS3_RSS_PROTO_IPV4_OPTIONS);
-C_ASSERT(NetPacketHashProtocolTypeIPv6 == HNS3_RSS_PROTO_IPV6);
-C_ASSERT(NetPacketHashProtocolTypeIPv6Extensions == HNS3_RSS_PROTO_IPV6_EXT);
-C_ASSERT(NetPacketHashProtocolTypeTcp == HNS3_RSS_PROTO_TCP);
-C_ASSERT(NetPacketHashProtocolTypeUdp == HNS3_RSS_PROTO_UDP);
-C_ASSERT(NetPacketTxIeee8021qActionFlagPriorityRequired == HNS3_TX_VLAN_FLAG_PRIORITY);
-C_ASSERT(NetPacketTxIeee8021qActionFlagVlanRequired == HNS3_TX_VLAN_FLAG_VLAN);
+C_ASSERT(NetPacketRxChecksumEvaluationNotChecked == A222_CSUM_EVAL_NOT_CHECKED);
+C_ASSERT(NetPacketRxChecksumEvaluationValid == A222_CSUM_EVAL_VALID);
+C_ASSERT(NetPacketRxChecksumEvaluationInvalid == A222_CSUM_EVAL_INVALID);
+C_ASSERT(NetPacketHashProtocolTypeNone == A222_RSS_PROTO_NONE);
+C_ASSERT(NetPacketHashProtocolTypeIPv4 == A222_RSS_PROTO_IPV4);
+C_ASSERT(NetPacketHashProtocolTypeIPv4Options == A222_RSS_PROTO_IPV4_OPTIONS);
+C_ASSERT(NetPacketHashProtocolTypeIPv6 == A222_RSS_PROTO_IPV6);
+C_ASSERT(NetPacketHashProtocolTypeIPv6Extensions == A222_RSS_PROTO_IPV6_EXT);
+C_ASSERT(NetPacketHashProtocolTypeTcp == A222_RSS_PROTO_TCP);
+C_ASSERT(NetPacketHashProtocolTypeUdp == A222_RSS_PROTO_UDP);
+C_ASSERT(NetPacketTxIeee8021qActionFlagPriorityRequired == A222_TX_VLAN_FLAG_PRIORITY);
+C_ASSERT(NetPacketTxIeee8021qActionFlagVlanRequired == A222_TX_VLAN_FLAG_VLAN);
 
 struct _A222_TX_QUEUE
 {
@@ -228,7 +228,7 @@ static VOID A222ProgramRxRingParked(
 
     for (USHORT i = 0u; i < totalDescs; i++) {
         tqp->RxDesc[i].addr = (UINT64)adapter->DummyRxSinkPa.QuadPart;
-        tqp->RxDesc[i].rx.BDBaseInfo = 0u;
+        tqp->RxDesc[i].rx.bdBaseInfo = 0u;
     }
     KeMemoryBarrier();
 
@@ -484,8 +484,8 @@ static BOOLEAN A222SwCompleteUdpChecksum(
                 return FALSE;
             }
             const UCHAR *va = (const UCHAR *)fva->VirtualAddress + frag->Offset + inFragOff;
-            hns3_bool_t oddStart = ((processed & 1u) != 0u) ? HNS3_TRUE : HNS3_FALSE;
-            sum = hns3_csum_add_bytes(sum, va, take, oddStart);
+            A222Bool oddStart = ((processed & 1u) != 0u) ? A222_TRUE : A222_FALSE;
+            sum = A222CsumAddBytes(sum, va, take, oddStart);
             processed += take;
         }
         curPos = fragEnd;
@@ -495,7 +495,7 @@ static BOOLEAN A222SwCompleteUdpChecksum(
         return FALSE;
     }
 
-    USHORT csum = hns3_csum_fold_udp(sum);
+    USHORT csum = A222CsumFoldUdp(sum);
     return A222WritePacketU16(fr, fragIndex, fragCount, vaExt, l4Offset + 6u, csum);
 }
 
@@ -511,10 +511,10 @@ static inline VOID A222ApplyTxVlanToDesc(
 
     if (inlineHasVlan) {
         d->tx.outerVLANTag = txVlanTci;
-        d->tx.olTypeVLANLenMSec |= HNS3_TXD_OVLAN_BIT;
+        d->tx.olTypeVLANLenMSec |= A222_TXD_OVLAN_BIT;
     } else {
         d->tx.vlanTag = txVlanTci;
-        d->tx.typeCSVLANTSOLen |= HNS3_TXD_VLAN_BIT;
+        d->tx.typeCSVLANTSOLen |= A222_TXD_VLAN_BIT;
     }
 }
 
@@ -834,12 +834,12 @@ static VOID EvtTxQueueAdvance(
             USHORT bdIdx = tx->NextToClean;
 
             for (USHORT k = 0u; k < bdCount; k++) {
-                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[bdIdx].tx.bdtp_fe_sc_vld_ra_ri);
-                if (!hns3_tx_bd_is_done(flags)) {
+                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[bdIdx].tx.txFlags);
+                if (!A222TxBdIsDone(flags)) {
                     allDone = FALSE;
                     break;
                 }
-                bdIdx = hns3_ring_advance(bdIdx, 1u, tx->DescCount);
+                bdIdx = A222RingAdvance(bdIdx, 1u, tx->DescCount);
             }
 
             if (!allDone) {
@@ -922,16 +922,16 @@ static VOID EvtTxQueueAdvance(
                 }
             }
 
-            ULONG vlanAction = hns3_tx_vlan_resolve(
+            ULONG vlanAction = A222TxVlanResolve(
                 txTagging,
                 txPcp,
                 txVid,
-                adapter->PriorityTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
-                adapter->VlanTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+                adapter->PriorityTaggingEnabled ? A222_TRUE : A222_FALSE,
+                adapter->VlanTaggingEnabled ? A222_TRUE : A222_FALSE,
                 adapter->StaticVlanId,
                 &txVlanTci
             );
-            if (vlanAction == HNS3_TX_VLAN_DROP) {
+            if (vlanAction == A222_TX_VLAN_DROP) {
                 A222LogError("TX queue %u: dropping packet with reserved VID=%u\n", tx->TqpId, txVid);
                 tx->PacketBdCounts[pr->NextIndex] = 0u;
                 tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
@@ -939,7 +939,7 @@ static VOID EvtTxQueueAdvance(
                 pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
                 continue;
             }
-            if (vlanAction == HNS3_TX_VLAN_INSERT) {
+            if (vlanAction == A222_TX_VLAN_INSERT) {
                 insertVlan = TRUE;
                 if (totalLen >= 14u && tx->VirtualAddressExt.Enabled) {
                     UCHAR etype[2] = { 0u, 0u };
@@ -969,11 +969,11 @@ static VOID EvtTxQueueAdvance(
 
         if (gsoMss > 0u) {
             // TSO (LSOv2 TCPv4/TCPv6) path.
-            UINT8 l3Type = HNS3_TXD_L3T_NONE;
+            UINT8 l3Type = A222_TXD_L3T_NONE;
             if (NetPacketIsIpv4(pkt)) {
-                l3Type = HNS3_TXD_L3T_IPV4;
+                l3Type = A222_TXD_L3T_IPV4;
             } else if (NetPacketIsIpv6(pkt)) {
-                l3Type = HNS3_TXD_L3T_IPV6;
+                l3Type = A222_TXD_L3T_IPV6;
             }
 
             USHORT l2Len = (USHORT)pkt->Layout.Layer2HeaderLength;
@@ -1000,7 +1000,7 @@ static VOID EvtTxQueueAdvance(
             UINT32 typeCsVlanTsoLen = 0u;
             UINT32 paylenField = 0u;
             USHORT mssField = 0u;
-            if (!hns3_tx_tso_encode(
+            if (!A222TxTsoEncode(
                     l3Type,
                     l2Len,
                     l3Len,
@@ -1028,16 +1028,16 @@ static VOID EvtTxQueueAdvance(
             }
 
             ULONG hdrLen = (ULONG)l2Len + (ULONG)l3Len + (ULONG)l4Len;
-            BOOLEAN needLinearize = (
+            BOOLEAN needCoalesce = (
                 nonEmptyFrags > A222_MAX_TSO_BD_NUM ||
                 anyOversizeFrag ||
-                hns3_tso_needs_linearize(fragLens, nonEmptyFrags, hdrLen, gsoMss))
+                A222TsoNeedsCoalesce(fragLens, (UINT32)nonEmptyFrags, hdrLen, gsoMss))
                 ? TRUE : FALSE;
 
-            if (needLinearize) {
+            if (needCoalesce) {
                 if (totalLen > A222_MAX_BD_SIZE || !tx->VirtualAddressExt.Enabled) {
                     A222LogError(
-                        "TX queue %u: cannot linearize TSO packet (totalLen=%lu vaExt=%u)\n",
+                        "TX queue %u: cannot coalesce TSO packet (totalLen=%lu vaExt=%u)\n",
                         tx->TqpId,
                         totalLen,
                         tx->VirtualAddressExt.Enabled ? 1u : 0u
@@ -1049,7 +1049,7 @@ static VOID EvtTxQueueAdvance(
                     continue;
                 }
 
-                if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
+                if (A222RingFreeCount(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
                     break;
                 }
 
@@ -1095,8 +1095,8 @@ static VOID EvtTxQueueAdvance(
                     continue;
                 }
 
-                // HNS3 v2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
-                if (l3Type == HNS3_TXD_L3T_IPV4) {
+                // Rev2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
+                if (l3Type == A222_TXD_L3T_IPV4) {
                     dst[(ULONG)l2Len + 10u] = 0u;
                     dst[(ULONG)l2Len + 11u] = 0u;
                 }
@@ -1109,23 +1109,23 @@ static VOID EvtTxQueueAdvance(
                 d->tx.paylenOL4Checksum = paylenField;
                 d->tx.mssHWChecksum = mssField;
                 A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
-                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
-                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+                d->tx.txFlags = A222TxBdFlags(A222_TRUE);
+                tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
 
                 tx->BounceInUseMask |= (1u << slot);
                 tx->PacketBounceSlot[pr->NextIndex] = slot;
                 tx->PacketBdCounts[pr->NextIndex] = 1u;
                 submittedBds += 1u;
             } else {
-                if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < nonEmptyFrags) {
+                if (A222RingFreeCount(tx->NextToUse, tx->NextToClean, tx->DescCount) < nonEmptyFrags) {
                     break;
                 }
 
-                // HNS3 v2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
+                // Rev2 IPv4 TSO requires IPv4 header checksum to be zero before DMA.
                 // Windows LSOv2 normally provides 0 here and the uncomplemented pseudo-header
-                // sum (TCP length = 0) in tcph->check; only write if non-zero to avoid dirtying
-                // header cache lines unnecessarily.
-                if (l3Type == HNS3_TXD_L3T_IPV4) {
+                // sum (TCP length = 0) in the TCP header checksum field; only write if non-zero
+                // to avoid dirtying header cache lines unnecessarily.
+                if (l3Type == A222_TXD_L3T_IPV4) {
                     UCHAR ipCsumBytes[2] = { 0u, 0u };
                     BOOLEAN readOk = A222ReadPacketBytes(
                         fr,
@@ -1177,8 +1177,8 @@ static VOID EvtTxQueueAdvance(
                     written++;
 
                     BOOLEAN isLast = (written == nonEmptyFrags) ? TRUE : FALSE;
-                    d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(isLast ? HNS3_TRUE : HNS3_FALSE);
-                    tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+                    d->tx.txFlags = A222TxBdFlags(isLast ? A222_TRUE : A222_FALSE);
+                    tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
                 }
 
                 tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
@@ -1200,7 +1200,7 @@ static VOID EvtTxQueueAdvance(
         if (nonTsoBounce) {
             if (totalLen > A222_MAX_BD_SIZE || !tx->VirtualAddressExt.Enabled) {
                 A222LogError(
-                    "TX queue %u: cannot linearize non-TSO packet (neededBds=%u totalLen=%lu)\n",
+                    "TX queue %u: cannot coalesce non-TSO packet (neededBds=%u totalLen=%lu)\n",
                     tx->TqpId,
                     neededBds,
                     totalLen
@@ -1211,7 +1211,7 @@ static VOID EvtTxQueueAdvance(
                 pr->NextIndex = NetRingIncrementIndex(pr, pr->NextIndex);
                 continue;
             }
-            if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
+            if (A222RingFreeCount(tx->NextToUse, tx->NextToClean, tx->DescCount) < 1u) {
                 break;
             }
             for (UCHAR s = 0u; s < A222_TX_BOUNCE_SLOTS; s++) {
@@ -1224,12 +1224,12 @@ static VOID EvtTxQueueAdvance(
                 break;
             }
         } else {
-            if (hns3_ring_free_count(tx->NextToUse, tx->NextToClean, tx->DescCount) < neededBds) {
+            if (A222RingFreeCount(tx->NextToUse, tx->NextToClean, tx->DescCount) < neededBds) {
                 break;
             }
         }
 
-        // Compute TX checksum offload descriptor word for first BD (HNS3 v2).
+        // Compute TX checksum offload descriptor word for first BD (rev2 silicon).
         // Always honor NetPacketTxChecksumActionRequired directly so in-flight
         // packets never transmit zeroed/pseudo-header checksums during offload toggles.
         ULONG typeCsVlanTsoLen = 0u;
@@ -1242,23 +1242,23 @@ static VOID EvtTxQueueAdvance(
                             ? TRUE : FALSE;
 
             if (reqL3 || reqL4) {
-                UINT8 l3Type = HNS3_TXD_L3T_NONE;
+                UINT8 l3Type = A222_TXD_L3T_NONE;
                 if (NetPacketIsIpv4(pkt)) {
-                    l3Type = HNS3_TXD_L3T_IPV4;
+                    l3Type = A222_TXD_L3T_IPV4;
                 } else if (NetPacketIsIpv6(pkt)) {
-                    l3Type = HNS3_TXD_L3T_IPV6;
+                    l3Type = A222_TXD_L3T_IPV6;
                     reqL3 = FALSE;
                 } else {
                     reqL3 = FALSE;
                     reqL4 = FALSE;
                 }
 
-                UINT8 l4Type = HNS3_TXD_L4T_UNKNOWN;
+                UINT8 l4Type = A222_TXD_L4T_UNKNOWN;
                 if (reqL4) {
                     if (pkt->Layout.Layer4Type == NetPacketLayer4TypeTcp) {
-                        l4Type = HNS3_TXD_L4T_TCP;
+                        l4Type = A222_TXD_L4T_TCP;
                     } else if (pkt->Layout.Layer4Type == NetPacketLayer4TypeUdp) {
-                        l4Type = HNS3_TXD_L4T_UDP;
+                        l4Type = A222_TXD_L4T_UDP;
                     } else {
                         reqL4 = FALSE;
                     }
@@ -1268,9 +1268,9 @@ static VOID EvtTxQueueAdvance(
                 USHORT l3Len = (USHORT)pkt->Layout.Layer3HeaderLength;
                 USHORT l4Len = (USHORT)pkt->Layout.Layer4HeaderLength;
                 if (reqL4 && l4Len == 0u) {
-                    if (l4Type == HNS3_TXD_L4T_UDP) {
+                    if (l4Type == A222_TXD_L4T_UDP) {
                         l4Len = 8u;
-                    } else if (l4Type == HNS3_TXD_L4T_TCP) {
+                    } else if (l4Type == A222_TXD_L4T_TCP) {
                         // Non-LSO NDIS TX checksum info may omit TCP header length;
                         // read TCP data offset from packet bytes when VA is available.
                         UCHAR tcpOffByte = 0u;
@@ -1306,9 +1306,9 @@ static VOID EvtTxQueueAdvance(
                     ? TRUE : FALSE;
 
                 if (lengthsValid) {
-                    // HNS3 v2 erratum: HW silently fails UDP checksum on non-encapsulated
+                    // Rev2 silicon erratum: HW silently fails UDP checksum on non-encapsulated
                     // UDP packets with dst port 4789 (VXLAN), 4790 (VXLAN-GPE), or 6081 (Geneve).
-                    if (reqL4 && l4Type == HNS3_TXD_L4T_UDP && tx->VirtualAddressExt.Enabled) {
+                    if (reqL4 && l4Type == A222_TXD_L4T_UDP && tx->VirtualAddressExt.Enabled) {
                         ULONG l4Offset = (ULONG)l2Len + (ULONG)l3Len;
                         UCHAR portBytes[2];
                         if (A222ReadPacketBytes(
@@ -1320,7 +1320,7 @@ static VOID EvtTxQueueAdvance(
                                 portBytes,
                                 2u)) {
                             USHORT dstPort = (USHORT)(((USHORT)portBytes[0] << 8) | (USHORT)portBytes[1]);
-                            if (hns3_is_v2_udp_csum_bug_port(dstPort)) {
+                            if (A222IsV2UdpCsumBugPort(dstPort)) {
                                 if (!A222SwCompleteUdpChecksum(
                                         fr,
                                         pkt->FragmentIndex,
@@ -1335,18 +1335,18 @@ static VOID EvtTxQueueAdvance(
                                     );
                                 }
                                 reqL4 = FALSE;
-                                l4Type = HNS3_TXD_L4T_UNKNOWN;
+                                l4Type = A222_TXD_L4T_UNKNOWN;
                                 l4Len = 0u;
                             }
                         }
                     }
 
                     if (reqL3 || reqL4) {
-                        typeCsVlanTsoLen = hns3_tx_csum_encode(
+                        typeCsVlanTsoLen = A222TxCsumEncode(
                             l3Type,
                             l4Type,
-                            reqL3 ? HNS3_TRUE : HNS3_FALSE,
-                            reqL4 ? HNS3_TRUE : HNS3_FALSE,
+                            reqL3 ? A222_TRUE : A222_FALSE,
+                            reqL4 ? A222_TRUE : A222_FALSE,
                             l2Len,
                             l3Len,
                             reqL4 ? l4Len : 0u
@@ -1401,8 +1401,8 @@ static VOID EvtTxQueueAdvance(
             d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
             d->tx.paylenOL4Checksum = sendLen;
             A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
-            d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
-            tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+            d->tx.txFlags = A222TxBdFlags(A222_TRUE);
+            tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
 
             tx->BounceInUseMask |= (1u << bounceSlot);
             tx->PacketBounceSlot[pr->NextIndex] = bounceSlot;
@@ -1431,8 +1431,8 @@ static VOID EvtTxQueueAdvance(
                 written++;
 
                 BOOLEAN isLast = (!needPad && (written == nonEmptyFrags)) ? TRUE : FALSE;
-                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(isLast ? HNS3_TRUE : HNS3_FALSE);
-                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+                d->tx.txFlags = A222TxBdFlags(isLast ? A222_TRUE : A222_FALSE);
+                tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
             }
 
             if (needPad) {
@@ -1440,8 +1440,8 @@ static VOID EvtTxQueueAdvance(
                 RtlZeroMemory(d, sizeof(*d));
                 d->addr = (UINT64)tx->PadBufferPa.QuadPart;
                 d->tx.sendSize = (USHORT)(A222_MIN_TX_LEN - totalLen);
-                d->tx.bdtp_fe_sc_vld_ra_ri = hns3_tx_bd_flags(HNS3_TRUE);
-                tx->NextToUse = hns3_ring_advance(tx->NextToUse, 1u, tx->DescCount);
+                d->tx.txFlags = A222TxBdFlags(A222_TRUE);
+                tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
             }
 
             tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
@@ -1469,7 +1469,7 @@ static VOID EvtTxQueueAdvance(
         KIRQL oldIrql;
         KeAcquireSpinLock(&tqp->Lock, &oldIrql);
         if (tqp->RingEnabled) {
-            // HNS3 TX_RING_TAIL_REG takes the incremental count of newly submitted BDs.
+            // TX_RING_TAIL_REG takes the incremental count of newly submitted BDs.
             A222WriteReg(adapter, tqpOffset + A222_TQP_TX_RING_TAIL_REG, submittedBds);
         } else {
             tqp->DeferredTxDoorbell += submittedBds;
@@ -1499,12 +1499,12 @@ static VOID EvtTxQueueSetNotificationEnabled(
             USHORT bdIdx = tx->NextToClean;
             A222TQP *tqp = &adapter->TQPs[tx->TqpId];
             for (USHORT k = 0u; k < bdCount; k++) {
-                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[bdIdx].tx.bdtp_fe_sc_vld_ra_ri);
-                if (!hns3_tx_bd_is_done(flags)) {
+                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[bdIdx].tx.txFlags);
+                if (!A222TxBdIsDone(flags)) {
                     ready = FALSE;
                     break;
                 }
-                bdIdx = hns3_ring_advance(bdIdx, 1u, tx->DescCount);
+                bdIdx = A222RingAdvance(bdIdx, 1u, tx->DescCount);
             }
             if (ready) {
                 A222TxQueueNotify(tx);
@@ -1528,7 +1528,7 @@ static VOID EvtTxQueueCancel(
 
     InterlockedExchange(&tx->NotificationArmed, 0);
 
-    // On HNS3 v2, RING_EN_REG is shared with RX[TqpId]. If RX is still started,
+    // On rev2 silicon, RING_EN_REG is shared with RX[TqpId]. If RX is still started,
     // wait for in-flight TX BDs to drain instead of stopping RX DMA.
     A222_ADAPTER *adapter = tx->Adapter;
     A222TQP *tqp = (adapter != NULL && adapter->TQPs != NULL) ? &adapter->TQPs[tx->TqpId] : NULL;
@@ -1557,7 +1557,7 @@ static VOID EvtTxQueueCancel(
         USHORT idx = tx->NextToClean;
         while (idx != tx->NextToUse) {
             RtlZeroMemory(&tqp->TxDesc[idx], sizeof(A222PacketDesc));
-            idx = hns3_ring_advance(idx, 1u, tx->DescCount);
+            idx = A222RingAdvance(idx, 1u, tx->DescCount);
         }
         KeMemoryBarrier();
         tx->NextToUse = tx->NextToClean;
@@ -1569,12 +1569,12 @@ static VOID EvtTxQueueCancel(
             drained = TRUE;
             USHORT idx = tx->NextToClean;
             while (idx != tx->NextToUse) {
-                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[idx].tx.bdtp_fe_sc_vld_ra_ri);
-                if (!hns3_tx_bd_is_done(flags)) {
+                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[idx].tx.txFlags);
+                if (!A222TxBdIsDone(flags)) {
                     drained = FALSE;
                     break;
                 }
-                idx = hns3_ring_advance(idx, 1u, tx->DescCount);
+                idx = A222RingAdvance(idx, 1u, tx->DescCount);
             }
             if (drained) {
                 break;
@@ -1955,7 +1955,7 @@ static NTSTATUS A222CreateRxBufferPool(
     ULONG bufIdx = 0u;
     for (ULONG c = 0u; c < chunkCount; c++) {
         PHYSICAL_ADDRESS chunkPa = { 0 };
-        // Hi1620/HNS3 DMA is hardware cache-coherent; allocate cached common buffers
+        // Hardware DMA is cache-coherent on this platform; allocate cached common buffers
         // so ARM64 CPU accesses RX packet headers/payloads at full WBWA speed.
         PVOID chunkVa = dmaAdapter->DmaOperations->AllocateCommonBuffer(
             dmaAdapter,
@@ -2451,7 +2451,7 @@ static VOID EvtRxQueueAdvance(
                 rx->PostedBufs[i] = buf;
                 A222PacketDesc *d = &tqp->RxDesc[i];
                 d->addr = (UINT64)buf->Pa.QuadPart;
-                d->rx.BDBaseInfo = 0u;
+                d->rx.bdBaseInfo = 0u;
                 primed++;
             }
 
@@ -2512,17 +2512,17 @@ static VOID EvtRxQueueAdvance(
         BOOLEAN foundFe = FALSE;
 
         for (USHORT k = 0u; k < maxScan; k++) {
-            ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.BDBaseInfo);
-            if (!hns3_rx_bd_is_valid(bdInfo)) {
+            ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.bdBaseInfo);
+            if (!A222RxBdIsValid(bdInfo)) {
                 incomplete = TRUE;
                 break;
             }
             bdCount++;
-            if (hns3_rx_bd_is_fe(bdInfo)) {
+            if (A222RxBdIsFe(bdInfo)) {
                 foundFe = TRUE;
                 break;
             }
-            scanIdx = hns3_ring_advance(scanIdx, 1u, rx->DescCount);
+            scanIdx = A222RingAdvance(scanIdx, 1u, rx->DescCount);
         }
 
         if (incomplete || bdCount == 0u) {
@@ -2556,22 +2556,22 @@ static VOID EvtRxQueueAdvance(
                 bufsOk = FALSE;
             }
             lastIdx = curIdx;
-            curIdx = hns3_ring_advance(curIdx, 1u, rx->DescCount);
+            curIdx = A222RingAdvance(curIdx, 1u, rx->DescCount);
         }
 
         A222PacketDesc *lastDesc = &tqp->RxDesc[lastIdx];
-        ULONG lastBdInfo = ReadULongNoFence(&lastDesc->rx.BDBaseInfo);
+        ULONG lastBdInfo = ReadULongNoFence(&lastDesc->rx.bdBaseInfo);
         ULONG l234 = ReadULongNoFence(&lastDesc->rx.l234Info);
         USHORT pktLen = ReadUShortNoFence(&lastDesc->rx.pktLen);
         ULONG rssHash = ReadULongNoFence(&lastDesc->rx.rssHash);
         USHORT rxVlanTag = ReadUShortNoFence(&lastDesc->rx.vlanTag);
         ULONG olInfo = ReadULongNoFence(&lastDesc->rx.olInfo);
 
-        hns3_rx_gro_info_t groInfo;
-        hns3_rx_gro_decode(lastBdInfo, l234, &groInfo);
+        A222RxGroInfo groInfo;
+        A222RxGroDecode(lastBdInfo, l234, &groInfo);
 
-        ULONG maxFrameAllowed = groInfo.is_gro
-            ? HNS3_MAX_GRO_PKT_LEN
+        ULONG maxFrameAllowed = groInfo.IsGro
+            ? A222_MAX_GRO_PKT_LEN
             : (adapter->MtuSize + ETH_LENGTH_OF_HEADER + 8u);
         if (maxFrameAllowed > 0xFFFFu) {
             maxFrameAllowed = 0xFFFFu;
@@ -2580,17 +2580,17 @@ static VOID EvtRxQueueAdvance(
 
         UINT8 rxRawPcp = 0u;
         UINT16 rxRawVid = 0u;
-        hns3_bool_t rxHasVlan = hns3_rx_vlan_decode(l234, rxVlanTag, olInfo, &rxRawPcp, &rxRawVid);
+        A222Bool rxHasVlan = A222RxVlanDecode(l234, rxVlanTag, olInfo, &rxRawPcp, &rxRawVid);
         UINT8 rxReportPcp = 0u;
         UINT16 rxReportVid = 0u;
-        BOOLEAN rxVlanAccepted = hns3_rx_vlan_filter(
+        BOOLEAN rxVlanAccepted = A222RxVlanFilter(
             rxHasVlan,
             rxRawPcp,
             rxRawVid,
-            adapter->PriorityTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
-            adapter->VlanTaggingEnabled ? HNS3_TRUE : HNS3_FALSE,
+            adapter->PriorityTaggingEnabled ? A222_TRUE : A222_FALSE,
+            adapter->VlanTaggingEnabled ? A222_TRUE : A222_FALSE,
             adapter->StaticVlanId,
-            ReadBooleanNoFence(&adapter->PromiscUc) ? HNS3_TRUE : HNS3_FALSE,
+            ReadBooleanNoFence(&adapter->PromiscUc) ? A222_TRUE : A222_FALSE,
             &rxReportPcp,
             &rxReportVid
         ) ? TRUE : FALSE;
@@ -2600,11 +2600,11 @@ static VOID EvtRxQueueAdvance(
             !rx->DropUntilFe &&
             bufsOk &&
             rxVlanAccepted &&
-            !hns3_rx_bd_has_error(l234, pktLen, maxTotalLen) &&
-            hns3_rx_validate_sg_lengths(bdSizes, bdCount, pktLen, rx->RxBufSize, maxTotalLen))
+            !A222RxBdHasError(l234, pktLen, maxTotalLen) &&
+            A222RxValidateSgLengths(bdSizes, bdCount, pktLen, rx->RxBufSize, maxTotalLen))
             ? TRUE : FALSE;
 
-        rx->NextToClean = hns3_ring_advance(rx->NextToClean, bdCount, rx->DescCount);
+        rx->NextToClean = A222RingAdvance(rx->NextToClean, bdCount, rx->DescCount);
         rx->PostedCount = (USHORT)(rx->PostedCount - bdCount);
 
         if (packetValid) {
@@ -2634,52 +2634,52 @@ static VOID EvtRxQueueAdvance(
                 retCtx->Handle = (NET_FRAGMENT_RETURN_CONTEXT_HANDLE)pktBufs[k];
             }
 
-            hns3_rx_csum_result_t csumRes;
-            hns3_rx_csum_eval(
+            A222RxCsumResult csumRes;
+            A222RxCsumEval(
                 lastBdInfo,
                 l234,
                 olInfo,
-                ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled) ? HNS3_TRUE : HNS3_FALSE,
-                ReadBooleanNoFence(&adapter->RxCsumTcpEnabled) ? HNS3_TRUE : HNS3_FALSE,
-                ReadBooleanNoFence(&adapter->RxCsumUdpEnabled) ? HNS3_TRUE : HNS3_FALSE,
+                ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled) ? A222_TRUE : A222_FALSE,
+                ReadBooleanNoFence(&adapter->RxCsumTcpEnabled) ? A222_TRUE : A222_FALSE,
+                ReadBooleanNoFence(&adapter->RxCsumUdpEnabled) ? A222_TRUE : A222_FALSE,
                 &csumRes
             );
 
-            // HNS3 v2 HW GRO validates every segment checksum before merging, updates
+            // Rev2 HW GRO validates every segment checksum before merging, updates
             // IP length/IPv4 header checksum, and leaves the merged TCP checksum stale.
             // Report valid L3/L4 checksums and RSC count only for non-tunneled,
             // error-free, non-fragmented IPv4(no-opt)/IPv6(no-ext) TCP coalesced frames.
-            UINT8 ol4Id = (UINT8)((olInfo >> HNS3_RXD_OL4ID_SHIFT) & HNS3_RXD_OL4ID_MASK);
+            UINT8 ol4Id = (UINT8)((olInfo >> A222_RXD_OL4ID_SHIFT) & A222_RXD_OL4ID_MASK);
             BOOLEAN validGroTcp = (
-                groInfo.is_gro &&
+                groInfo.IsGro &&
                 ol4Id == 0u &&
-                !csumRes.is_frag &&
-                (l234 & (HNS3_RXD_L3E_MASK | HNS3_RXD_L4E_MASK |
-                         HNS3_RXD_OL3E_MASK | HNS3_RXD_OL4E_MASK)) == 0u &&
-                (csumRes.l3_id == HNS3_RX_L3_IPV4 || csumRes.l3_id == HNS3_RX_L3_IPV6) &&
-                csumRes.l4_id == HNS3_RX_L4_TCP)
+                !csumRes.IsFrag &&
+                (l234 & (A222_RXD_L3E_MASK | A222_RXD_L4E_MASK |
+                         A222_RXD_OL3E_MASK | A222_RXD_OL4E_MASK)) == 0u &&
+                (csumRes.L3Id == A222_RX_L3_IPV4 || csumRes.L3Id == A222_RX_L3_IPV6) &&
+                csumRes.L4Id == A222_RX_L4_TCP)
                 ? TRUE : FALSE;
 
             if (validGroTcp) {
-                if (csumRes.l3_id == HNS3_RX_L3_IPV4) {
-                    csumRes.l3_eval = HNS3_CSUM_EVAL_VALID;
+                if (csumRes.L3Id == A222_RX_L3_IPV4) {
+                    csumRes.L3Eval = A222_CSUM_EVAL_VALID;
                 }
-                csumRes.l4_eval = HNS3_CSUM_EVAL_VALID;
+                csumRes.L4Eval = A222_CSUM_EVAL_VALID;
             }
 
             // Populate Layer3Type & Layer4Type so NetAdapterCx maps NET_PACKET_CHECKSUM
             // and NET_PACKET_RSC into NDIS receive offload info.
-            switch (csumRes.l3_id) {
-            case HNS3_RX_L3_IPV4:
+            switch (csumRes.L3Id) {
+            case A222_RX_L3_IPV4:
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4NoOptions;
                 break;
-            case HNS3_RX_L3_IPV4_OPT:
+            case A222_RX_L3_IPV4_OPT:
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv4WithOptions;
                 break;
-            case HNS3_RX_L3_IPV6:
+            case A222_RX_L3_IPV6:
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv6NoExtensions;
                 break;
-            case HNS3_RX_L3_IPV6_EXT:
+            case A222_RX_L3_IPV6_EXT:
                 pkt->Layout.Layer3Type = NetPacketLayer3TypeIPv6WithExtensions;
                 break;
             default:
@@ -2688,11 +2688,11 @@ static VOID EvtRxQueueAdvance(
             }
 
             if (pkt->Layout.Layer3Type != NetPacketLayer3TypeUnspecified) {
-                if (csumRes.is_frag) {
+                if (csumRes.IsFrag) {
                     pkt->Layout.Layer4Type = NetPacketLayer4TypeIPFragment;
-                } else if (csumRes.l4_id == HNS3_RX_L4_TCP) {
+                } else if (csumRes.L4Id == A222_RX_L4_TCP) {
                     pkt->Layout.Layer4Type = NetPacketLayer4TypeTcp;
-                } else if (csumRes.l4_id == HNS3_RX_L4_UDP) {
+                } else if (csumRes.L4Id == A222_RX_L4_UDP) {
                     pkt->Layout.Layer4Type = NetPacketLayer4TypeUdp;
                 } else {
                     pkt->Layout.Layer4Type = NetPacketLayer4TypeUnspecified;
@@ -2704,8 +2704,8 @@ static VOID EvtRxQueueAdvance(
                     NetExtensionGetPacketChecksum(&rx->ChecksumExt, pr->BeginIndex);
                 RtlZeroMemory(pktCsum, sizeof(*pktCsum));
                 pktCsum->Layer2 = NetPacketRxChecksumEvaluationNotChecked;
-                pktCsum->Layer3 = (UINT8)(csumRes.l3_eval & 0x3u);
-                pktCsum->Layer4 = (UINT8)(csumRes.l4_eval & 0x3u);
+                pktCsum->Layer3 = (UINT8)(csumRes.L3Eval & 0x3u);
+                pktCsum->Layer4 = (UINT8)(csumRes.L4Eval & 0x3u);
             }
 
             if (rx->RscExt.Enabled) {
@@ -2713,7 +2713,7 @@ static VOID EvtRxQueueAdvance(
                     NetExtensionGetPacketRsc(&rx->RscExt, pr->BeginIndex);
                 RtlZeroMemory(pktRsc, sizeof(*pktRsc));
                 if (validGroTcp) {
-                    pktRsc->TCP.CoalescedSegmentCount = groInfo.gro_count;
+                    pktRsc->TCP.CoalescedSegmentCount = groInfo.GroCount;
                     pktRsc->TCP.DuplicateAckCount = 0u;
                 }
             }
@@ -2723,7 +2723,7 @@ static VOID EvtRxQueueAdvance(
                     NetExtensionGetPacketHash(&rx->HashExt, pr->BeginIndex);
                 RtlZeroMemory(pktHash, sizeof(*pktHash));
                 if (ReadBooleanNoFence(&adapter->RssEnabled)) {
-                    UINT16 protoType = hns3_rx_hash_protocol_type(
+                    UINT16 protoType = A222RxHashProtocolType(
                         l234,
                         ReadULongNoFence(&adapter->RssProtocolType)
                     );
@@ -2772,16 +2772,16 @@ static VOID EvtRxQueueAdvance(
             rx->PostedBufs[rx->NextToUse] = buf;
             A222PacketDesc *d = &tqp->RxDesc[rx->NextToUse];
             d->addr = (UINT64)buf->Pa.QuadPart;
-            d->rx.BDBaseInfo = 0u;
+            d->rx.bdBaseInfo = 0u;
 
-            rx->NextToUse = hns3_ring_advance(rx->NextToUse, 1u, rx->DescCount);
+            rx->NextToUse = A222RingAdvance(rx->NextToUse, 1u, rx->DescCount);
             rx->PostedCount++;
             refilled++;
         }
 
         if (refilled > 0u) {
             KeMemoryBarrier();
-            // HNS3 RX_RING_HEAD_REG takes the incremental count of newly refilled RX BDs.
+            // RX_RING_HEAD_REG takes the incremental count of newly refilled RX BDs.
             A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_HEAD_REG, refilled);
         }
 
@@ -2844,18 +2844,18 @@ static VOID EvtRxQueueSetNotificationEnabled(
                 BOOLEAN ready = FALSE;
 
                 for (USHORT k = 0u; k < maxScan; k++) {
-                    ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.BDBaseInfo);
-                    if (!hns3_rx_bd_is_valid(bdInfo)) {
+                    ULONG bdInfo = ReadULongNoFence(&tqp->RxDesc[scanIdx].rx.bdBaseInfo);
+                    if (!A222RxBdIsValid(bdInfo)) {
                         break;
                     }
                     bdCount++;
-                    if (hns3_rx_bd_is_fe(bdInfo) || (k + 1u == A222_MAX_RX_BD_PER_PKT)) {
+                    if (A222RxBdIsFe(bdInfo) || (k + 1u == A222_MAX_RX_BD_PER_PKT)) {
                         if (availPkts >= 1u && availFrags >= (UINT32)bdCount) {
                             ready = TRUE;
                         }
                         break;
                     }
-                    scanIdx = hns3_ring_advance(scanIdx, 1u, rx->DescCount);
+                    scanIdx = A222RingAdvance(scanIdx, 1u, rx->DescCount);
                 }
 
                 if (ready) {

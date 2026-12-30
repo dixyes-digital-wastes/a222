@@ -1,17 +1,14 @@
 #pragma once
 
-/*
- * hns3_desc
- * all integers are little-endian
- */
+// Hardware TX/RX packet buffer descriptor (32 bytes, little-endian)
 #pragma pack(push, 1)
 typedef struct _A222PacketDesc {
     union {
         UINT64 addr;  // Address of the packet data
         USHORT checksum;
         struct {
-            ULONG ts_nsec;
-            ULONG ts_sec;
+            ULONG tsNsec;
+            ULONG tsSec;
         };
     };
     union {
@@ -41,9 +38,9 @@ typedef struct _A222PacketDesc {
                     BYTE ol4Len;
                 };
             };
-			ULONG paylenOL4Checksum;
-			USHORT bdtp_fe_sc_vld_ra_ri; // ?
-			USHORT mssHWChecksum;
+            ULONG paylenOL4Checksum;
+            USHORT txFlags;
+            USHORT mssHWChecksum;
         } tx;
         
         struct {
@@ -58,12 +55,12 @@ typedef struct _A222PacketDesc {
             union {
                 ULONG olInfo;
                 struct {
-                    USHORT o_dm_vlan_id_fb; // ?
-                    USHORT ot_vlan_tag; // ?
+                    USHORT outerVlanMeta;
+                    USHORT outerVlanTag;
                 };
             };
 
-            ULONG BDBaseInfo;
+            ULONG bdBaseInfo;
         } rx;
     };
 } A222PacketDesc;

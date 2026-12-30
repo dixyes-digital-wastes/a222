@@ -8,7 +8,7 @@ LIBS = setupapi.lib
 
 all: $(OUT_BIN)
 
-$(OUT_BIN): a222diag.c ..\a222_ioctl.h ..\hns3_proto.h
+$(OUT_BIN): a222diag.c ..\a222_ioctl.h ..\a222_proto.h
 	@if not exist $(BUILD_DIR) mkdir $(BUILD_DIR)
 	$(CC) $(CFLAGS) /Fo$(OUT_OBJ) /Fe$(OUT_BIN) a222diag.c /link $(LIBS)
 

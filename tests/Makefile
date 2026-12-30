@@ -17,13 +17,13 @@ all: test
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(NATIVE_BIN): test_proto.c test_framework.h ../hns3_proto.h | $(BUILD_DIR)
+$(NATIVE_BIN): test_proto.c test_framework.h ../a222_proto.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -o $@ test_proto.c
 
 test: $(NATIVE_BIN)
 	./$(NATIVE_BIN)
 
-$(ARM64_BIN): test_proto.c test_framework.h ../hns3_proto.h | $(BUILD_DIR)
+$(ARM64_BIN): test_proto.c test_framework.h ../a222_proto.h | $(BUILD_DIR)
 	$(ARM64_CC) $(CFLAGS) -static -o $@ test_proto.c
 
 test-arm64: $(ARM64_BIN)

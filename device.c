@@ -99,7 +99,7 @@ static NTSTATUS GetResource(
         goto out;
     }
 
-    // see hclge_init_msi
+    // Require at least the minimum MSI-X vector count (misc + 1 data queue)
     if (interruptResourceCount < A222_MIN_VECTOR_NUM) {
         A222LogError(
             "Invalid interrupt resource count: %lu (need >= %u)\n",
@@ -309,7 +309,7 @@ static NTSTATUS InitializeHardware(
     // Defensively wait for any in-progress PF/Global reset to finish before touching CSQ.
     (VOID)A222WaitHwResetDone(adapter, 5000u);
 
-    // hclge_comm_cmd_queue_init
+    // Initialize command send queue
     status = InitCommandQueue(adapter);
     if (!NT_SUCCESS(status)) {
         TraceError(
@@ -323,7 +323,7 @@ static NTSTATUS InitializeHardware(
     // 获取一些信息
 
     {
-        // hclge_comm_cmd_init
+        // Query firmware version and hardware revision
         A222FirmwareVersion firmwareVersion = { 0 };
         status = QueryFirmwareVersionSync(adapter, &firmwareVersion);
         if (!NT_SUCCESS(status)) {
@@ -364,10 +364,10 @@ static NTSTATUS InitializeHardware(
             status = STATUS_INVALID_PARAMETER;
             goto out;
         }
-        // TODO: REV3 hclge_comm_firmware_compat_config
+        // TODO: REV3 firmware capability negotiation
     }
 
-    // hclge_clear_hw_resource
+    // Clear stale hardware state
     status = ClearHardwareResource(adapter);
     if (!NT_SUCCESS(status)) {
         TraceError(
@@ -378,10 +378,9 @@ static NTSTATUS InitializeHardware(
         goto out;
     }
 
-    // hclge_get_cap
+    // Query PF capabilities and function status
     {
-        //  hclge_query_function_status
-        // 这个是给VF用的，我们暂且不支持VF，就判断一下如果不是done就退出（linux驱动行为）
+        // Wait/verify PF function ready state (VF is not supported)
         A222FunctionStatus functionStatus = { 0 };
         status = QueryFunctionStatus(adapter, &functionStatus);
         if (!NT_SUCCESS(status)) {
@@ -417,7 +416,7 @@ static NTSTATUS InitializeHardware(
     }
 
     {
-        // hclge_query_pf_resource
+        // Query PF queue, buffer, and MSI-X resources
         A222PFResources pfResources = { 0 };
         status = QueryPFResources(adapter, &pfResources);
         if (!NT_SUCCESS(status)) {
@@ -452,14 +451,14 @@ static NTSTATUS InitializeHardware(
         } else {
             adapter->TxBufSize = A222_DEFAULT_TX_BUF_SIZE;
         }
-        adapter->TxBufSize = roundup(adapter->TxBufSize, A222_BUF_SIZE_UNIT);
+        adapter->TxBufSize = A222AlignUp(adapter->TxBufSize, A222_BUF_SIZE_UNIT);
 
         if (pfResources.DvBufSize) {
             adapter->DvBufSize = pfResources.DvBufSize << 7; // TODO: macro
         } else {
             adapter->DvBufSize = A222_DEFAULT_DV_BUF_SIZE;
         }
-        adapter->DvBufSize = roundup(adapter->DvBufSize, A222_BUF_SIZE_UNIT);
+        adapter->DvBufSize = A222AlignUp(adapter->DvBufSize, A222_BUF_SIZE_UNIT);
 
         adapter->NICMSICount = pfResources.MSIXCapLocalIDNumberNIC;
         if (adapter->NICMSICount < A222_MIN_VECTOR_NUM) {
@@ -492,11 +491,9 @@ static NTSTATUS InitializeHardware(
         );
     }
 
-    // hclge_query_dev_specs
+    // Query device-revision-specific limits
     {
         if (adapter->HardwareRevision < A222_HARDWARE_REV3) {
-            // hclge_query_mac_stats_num
-            //  hclge_mac_query_reg_num
             adapter->MacStatRegNum = A222_MAC_STATS_MAX_NUM_V1;
             // TODO: devspec
         } else {
@@ -514,10 +511,8 @@ static NTSTATUS InitializeHardware(
         }
     }
 
-    // hclge_configure
+    // Load firmware configuration parameters
     {
-        // 这里只读A222Cfg到adapter结构体上，linux驱动里还做了很多处理这些值的东西
-        // 等我们用到再写
         status = GetCfgParam(adapter, &adapter->Config);
         if (!NT_SUCCESS(status)) {
             TraceError(
@@ -595,11 +590,10 @@ static NTSTATUS InitializeHardware(
         );
     }
 
-    // hclge_init_msi初始化中断的流程在GetResource实现了
+    // MSI-X interrupt objects are initialized in GetResource above
 
-    // hclge_alloc_tqps
+    // Allocate TQP descriptor rings (enabled on queue start)
     {
-        // 这里只准备一下tqp，启用在EvtAdapterCreateTxQueue EvtAdapterCreateRxQueue里
         status = AllocateTQPs(adapter);
         if (!NT_SUCCESS(status)) {
             A222LogError("AllocateTQPs failed: 0x%08lx\n", status);

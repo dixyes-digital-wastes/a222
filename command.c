@@ -4,10 +4,10 @@
 #include "adapter.h"
 #include "a222_magics.h"
 #include "command.h"
-#include "hns3_proto.h"
+#include "a222_proto.h"
 
 C_ASSERT(sizeof(A222CmdDesc) == 32);
-C_ASSERT(sizeof(A222CmdDesc) == sizeof(hns3_cmd_desc_t));
+C_ASSERT(sizeof(A222CmdDesc) == sizeof(A222ProtoCmdDesc));
 C_ASSERT(sizeof(A222MDIOCfgCmd) == 24);
 C_ASSERT(sizeof(ULONG) == sizeof(uint32_t));
 C_ASSERT(sizeof(USHORT) == sizeof(uint16_t));
@@ -146,8 +146,7 @@ VOID StopCommandQueue(
     TraceExitResult(STATUS_SUCCESS);
 }
 
-// linux驱动里所有csq、crq发送的cmd都是带HCLGE_COMM_CMD_FLAG_NO_INTR的
-// 都要阻塞执行，所以就偷懒不实现异步cmd执行了
+// All CSQ commands are issued with A222_CMD_FLAG_NO_INTR and polled synchronously.
 _Use_decl_annotations_
 NTSTATUS ExecuteCommandsSyncEx(
     A222_ADAPTER *adapter,
@@ -193,11 +192,11 @@ NTSTATUS ExecuteCommandsSyncEx(
     USHORT reqOpcode = cmdDesc[0].opcode;
     BOOLEAN isChained = (cmdCount > 1 && (cmdDesc[0].flags & A222_CMD_FLAG_NEXT) != 0) ? TRUE : FALSE;
 
-    if (!hns3_csq_copy_in(
-            (hns3_cmd_desc_t *)cmdQueue->queue,
+    if (!A222CsqCopyIn(
+            (A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (const hns3_cmd_desc_t *)cmdDesc,
+            (const A222ProtoCmdDesc *)cmdDesc,
             cmdCount,
             &newNextToUse)) {
         status = STATUS_INVALID_PARAMETER;
@@ -260,11 +259,11 @@ NTSTATUS ExecuteCommandsSyncEx(
     KeMemoryBarrier();
 
     // 读取命令返回值
-    if (!hns3_csq_copy_out(
-            (const hns3_cmd_desc_t *)cmdQueue->queue,
+    if (!A222CsqCopyOut(
+            (const A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (hns3_cmd_desc_t *)cmdDesc,
+            (A222ProtoCmdDesc *)cmdDesc,
             cmdCount)) {
         status = STATUS_INVALID_PARAMETER;
         goto out;
@@ -272,14 +271,14 @@ NTSTATUS ExecuteCommandsSyncEx(
 
     USHORT errIdx = 0;
     USHORT fwRet = 0;
-    if (hns3_csq_is_special_opcode(reqOpcode)) {
+    if (A222CsqIsSpecialOpcode(reqOpcode)) {
         fwRet = cmdDesc[0].ret;
         errIdx = 0u;
     } else {
-        fwRet = hns3_csq_check_retval(
-            (const hns3_cmd_desc_t *)cmdDesc,
+        fwRet = A222CsqCheckRetval(
+            (const A222ProtoCmdDesc *)cmdDesc,
             cmdCount,
-            isChained ? HNS3_TRUE : HNS3_FALSE,
+            isChained ? A222_TRUE : A222_FALSE,
             &errIdx
         );
     }
@@ -355,11 +354,11 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
     }
 
     oldNextToUse = cmdQueue->nextToUse;
-    if (!hns3_csq_copy_in(
-            (hns3_cmd_desc_t *)cmdQueue->queue,
+    if (!A222CsqCopyIn(
+            (A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (const hns3_cmd_desc_t *)cmdDesc,
+            (const A222ProtoCmdDesc *)cmdDesc,
             cmdCount,
             &newNextToUse)) {
         KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
@@ -399,14 +398,14 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
             }
             ULONG hwHead = A222ReadReg(adapter, A222_CSQ_HEAD_REG);
             USHORT curNtu = cmdQueue->nextToUse;
-            if (hns3_csq_slot_completed(
+            if (A222CsqSlotCompleted(
                     oldNextToUse,
                     cmdCount,
                     (USHORT)(hwHead & 0xFFFFu),
                     curNtu,
                     A222_CMQ_DESC_NUM)) {
                 commandDone = TRUE;
-                break; // Keep CSQ.lock held for copy_out below.
+                break; // Keep CSQ.lock held for copy-out below.
             }
             KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
         }
@@ -424,11 +423,11 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
 
     // CSQ.lock is held here.
     KeMemoryBarrier();
-    if (!hns3_csq_copy_out(
-            (const hns3_cmd_desc_t *)cmdQueue->queue,
+    if (!A222CsqCopyOut(
+            (const A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (hns3_cmd_desc_t *)cmdDesc,
+            (A222ProtoCmdDesc *)cmdDesc,
             cmdCount)) {
         KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
         return STATUS_INVALID_PARAMETER;
@@ -437,14 +436,14 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
 
     USHORT errIdx = 0u;
     USHORT fwRet = 0u;
-    if (hns3_csq_is_special_opcode(reqOpcode)) {
+    if (A222CsqIsSpecialOpcode(reqOpcode)) {
         fwRet = cmdDesc[0].ret;
         errIdx = 0u;
     } else {
-        fwRet = hns3_csq_check_retval(
-            (const hns3_cmd_desc_t *)cmdDesc,
+        fwRet = A222CsqCheckRetval(
+            (const A222ProtoCmdDesc *)cmdDesc,
             cmdCount,
-            isChained ? HNS3_TRUE : HNS3_FALSE,
+            isChained ? A222_TRUE : A222_FALSE,
             &errIdx
         );
     }
@@ -527,7 +526,7 @@ NTSTATUS QueryFunctionStatus(
         .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
     };
 
-    // linux驱动里这个命令有5次重试，间隔1-2ms
+    // Use a 10ms timeout to accommodate firmware startup latency.
     status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 10000);
     if (!NT_SUCCESS(status)) {
         goto out;
@@ -611,7 +610,7 @@ NTSTATUS GetCfgParam(
             .flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR
         }
     };
-    // magic (see hclge_get_cfg)
+    // Request 16-byte chunks at byte offsets 0 and 16 (4 dwords each).
     cmdDescs[0].data[0] = ((0 * 16) << 0) | ((16 / 4) << 24);
     cmdDescs[1].data[0] = ((1 * 16) << 0) | ((16 / 4) << 24);
 
@@ -620,8 +619,8 @@ NTSTATUS GetCfgParam(
         goto out;
     }
 
-    hns3_parsed_cfg_t parsed;
-    hns3_parse_cfg_param(
+    A222ParsedCfg parsed;
+    A222ParseCfgParam(
         (const uint32_t *)cmdDescs[0].data,
         (const uint32_t *)cmdDescs[1].data,
         &parsed
@@ -629,20 +628,20 @@ NTSTATUS GetCfgParam(
 
     RtlZeroMemory(cfg, sizeof(*cfg));
     cfg->MACAddress.Length = 6;
-    RtlCopyMemory(cfg->MACAddress.Address, parsed.mac_addr, sizeof(parsed.mac_addr));
-    cfg->NUMANodeMap = parsed.numa_node_map;
-    cfg->VFRSSSizeMax = parsed.vf_rss_size_max;
-    cfg->PFRSSSizeMax = parsed.pf_rss_size_max;
-    cfg->TxSpareBufSize = parsed.tx_spare_buf_size;
-    cfg->TQPDescNum = parsed.tqp_desc_num;
-    cfg->RxBufSize = parsed.rx_buf_size;
-    cfg->UMVSpace = parsed.umv_space;
-    cfg->SpeedAbility = parsed.speed_ability;
-    cfg->TCCount = parsed.tc_count;
-    cfg->PhyAddress = parsed.phy_address;
-    cfg->DefaultSpeed = parsed.default_speed;
-    cfg->MediaType = parsed.media_type;
-    cfg->VLANFilteringCapability = parsed.vlan_filtering_cap;
+    RtlCopyMemory(cfg->MACAddress.Address, parsed.MacAddr, sizeof(parsed.MacAddr));
+    cfg->NUMANodeMap = parsed.NumaNodeMap;
+    cfg->VFRSSSizeMax = parsed.VfRssSizeMax;
+    cfg->PFRSSSizeMax = parsed.PfRssSizeMax;
+    cfg->TxSpareBufSize = parsed.TxSpareBufSize;
+    cfg->TQPDescNum = parsed.TqpDescNum;
+    cfg->RxBufSize = parsed.RxBufSize;
+    cfg->UMVSpace = parsed.UmvSpace;
+    cfg->SpeedAbility = parsed.SpeedAbility;
+    cfg->TCCount = parsed.TcCount;
+    cfg->PhyAddress = parsed.PhyAddress;
+    cfg->DefaultSpeed = parsed.DefaultSpeed;
+    cfg->MediaType = parsed.MediaType;
+    cfg->VLANFilteringCapability = parsed.VlanFilteringCap;
 
     TraceDebug(
         TraceLoggingPointer(adapter, "Adapter"),
@@ -816,7 +815,7 @@ NTSTATUS SetTQPComEnableSync(
     };
     BYTE *payload = (BYTE *)cmdDesc.data;
     *(USHORT *)&payload[0] = tqpId;
-    *(USHORT *)&payload[2] = 0; // stream_id
+    *(USHORT *)&payload[2] = 0; // streamId
     payload[4] = enabled ? 1 : 0;
 
     return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
@@ -869,7 +868,7 @@ NTSTATUS TriggerPfFuncResetSync(
         return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1u, 50000u);
     }
 
-    // HCLGE_COMM_CMDQ_CFG_RST_TIMEOUT = 1s at PASSIVE_LEVEL without holding CSQ spinlock.
+    // Wait up to 1s for reset trigger completion at PASSIVE_LEVEL without holding CSQ spinlock.
     A222CmdQueue *cmdQueue = &adapter->CSQ;
     KIRQL oldIrql;
     USHORT oldNextToUse = 0u;
@@ -884,11 +883,11 @@ NTSTATUS TriggerPfFuncResetSync(
     }
 
     oldNextToUse = cmdQueue->nextToUse;
-    if (!hns3_csq_copy_in(
-            (hns3_cmd_desc_t *)cmdQueue->queue,
+    if (!A222CsqCopyIn(
+            (A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (const hns3_cmd_desc_t *)&cmdDesc,
+            (const A222ProtoCmdDesc *)&cmdDesc,
             1u,
             &newNextToUse)) {
         KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
@@ -934,18 +933,18 @@ NTSTATUS TriggerPfFuncResetSync(
     KeMemoryBarrier();
     KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
     if (cmdQueue->queue != NULL) {
-        (VOID)hns3_csq_copy_out(
-            (const hns3_cmd_desc_t *)cmdQueue->queue,
+        (VOID)A222CsqCopyOut(
+            (const A222ProtoCmdDesc *)cmdQueue->queue,
             A222_CMQ_DESC_NUM,
             oldNextToUse,
-            (hns3_cmd_desc_t *)&cmdDesc,
+            (A222ProtoCmdDesc *)&cmdDesc,
             1u
         );
     }
     KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
 
     USHORT errIdx = 0u;
-    USHORT fwRet = hns3_csq_first_error((const hns3_cmd_desc_t *)&cmdDesc, 1u, &errIdx);
+    USHORT fwRet = A222CsqFirstError((const A222ProtoCmdDesc *)&cmdDesc, 1u, &errIdx);
     if (fwRet != 0u) {
         A222LogError("TriggerPfFuncResetSync FW error: ret=%u\n", fwRet);
         return STATUS_IO_DEVICE_ERROR;
@@ -963,7 +962,7 @@ NTSTATUS SendPfResetDoneSync(
     cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN;
 
     BYTE *payload = (BYTE *)cmdDesc.data;
-    payload[0] = 0x01u; // HCLGE_PF_RESET_DONE_BIT
+    payload[0] = (BYTE)A222_PF_RESET_DONE_BIT;
 
     return ExecuteCommandsSyncEx(adapter, &adapter->CSQ, &cmdDesc, 1u, 0u, TRUE, NULL);
 }
@@ -974,7 +973,7 @@ NTSTATUS MDIOReadSync(
     _In_ BYTE regAddr,
     _Out_ USHORT *data
 ) {
-    if (data == NULL || phyId >= HNS3_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
+    if (data == NULL || phyId >= A222_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -986,7 +985,7 @@ NTSTATUS MDIOReadSync(
     cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR;
 
     A222MDIOCfgCmd *req = (A222MDIOCfgCmd *)cmdDesc.data;
-    req->ctrlBit = hns3_mdio_ctrl_byte(HNS3_TRUE);
+    req->ctrlBit = A222MdioCtrlByte(A222_TRUE);
     req->phyId = (BYTE)(phyId & 0x1Fu);
     req->phyAddr = (BYTE)(regAddr & 0x1Fu);
 
@@ -1011,7 +1010,7 @@ NTSTATUS MDIOWriteSync(
     _In_ BYTE regAddr,
     _In_ USHORT data
 ) {
-    if (phyId >= HNS3_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
+    if (phyId >= A222_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -1021,7 +1020,7 @@ NTSTATUS MDIOWriteSync(
     cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN;
 
     A222MDIOCfgCmd *req = (A222MDIOCfgCmd *)cmdDesc.data;
-    req->ctrlBit = hns3_mdio_ctrl_byte(HNS3_FALSE);
+    req->ctrlBit = A222MdioCtrlByte(A222_FALSE);
     req->phyId = (BYTE)(phyId & 0x1Fu);
     req->phyAddr = (BYTE)(regAddr & 0x1Fu);
     req->dataWrite = data;

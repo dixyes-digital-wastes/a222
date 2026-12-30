@@ -128,14 +128,6 @@ static NTSTATUS HandleGetHwStats(
         return STATUS_DEVICE_NOT_READY;
     }
 
-    if (!adapter->HardwareInitialized ||
-        adapter->Suspended ||
-        !adapter->InD0 ||
-        InterlockedCompareExchange(&adapter->ResetInProgress, 0, 0) != 0) {
-        KeReleaseMutex(&adapter->MacStateLock, FALSE);
-        return STATUS_DEVICE_NOT_READY;
-    }
-
     ULONGLONG now100ns = KeQueryInterruptTime();
     status = STATUS_SUCCESS;
     if (adapter->MacStatsCount == 0u ||
@@ -191,14 +183,6 @@ static NTSTATUS HandleGetSfpEeprom(
 
     RtlZeroMemory(out, sizeof(*out));
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
-
-    if (!adapter->HardwareInitialized ||
-        adapter->Suspended ||
-        !adapter->InD0 ||
-        InterlockedCompareExchange(&adapter->ResetInProgress, 0, 0) != 0) {
-        KeReleaseMutex(&adapter->MacStateLock, FALSE);
-        return STATUS_DEVICE_NOT_READY;
-    }
 
     if (!adapter->HardwareInitialized ||
         adapter->Suspended ||

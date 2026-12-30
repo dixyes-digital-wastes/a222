@@ -104,7 +104,7 @@ drvload a222.inf
 
 ## 4. 运行纯 C 单元测试
 
-`hns3_proto.h` 不依赖 WDK，Windows 和 Linux 下都能直接编跑：
+`a222_proto.h` 不依赖 WDK，Windows 和 Linux 下都能直接编跑：
 
 ```cmd
 :: Windows (Developer Command Prompt, nmake + cl, /std:c11 /W4 /WX)

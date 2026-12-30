@@ -1,7 +1,6 @@
 #pragma once
 
-// common hns3 magics, values are from linux kernel
-// comments are guessed, not confirmed
+// Hardware register offsets, command opcodes, and protocol constants
 
 #define A222_CONF_REG_SIZE 0x100000 // only for validation
 
@@ -95,6 +94,7 @@
 #define A222_OPC_QUERY_PF_RSRC 0x0023
 #define A222_OPC_GET_CFG_PARAM 0x0025
 #define A222_OPC_PF_RST_DONE 0x0026
+#define A222_PF_RESET_DONE_BIT (1u << 0)
 #define A222_OPC_STATS_MAC 0x0032
 #define A222_OPC_STATS_MAC_ALL 0x0034
 
@@ -115,11 +115,11 @@
 #define A222_OPC_TM_PG_WEIGHT 0x0809
 #define A222_OPC_TM_QS_WEIGHT 0x080A
 #define A222_OPC_TM_PRI_WEIGHT 0x080B
-#define A222_OPC_TM_PRI_C_SHAPPING 0x080C
-#define A222_OPC_TM_PRI_P_SHAPPING 0x080D
-#define A222_OPC_TM_PG_C_SHAPPING 0x080E
-#define A222_OPC_TM_PG_P_SHAPPING 0x080F
-#define A222_OPC_TM_PORT_SHAPPING 0x0810
+#define A222_OPC_TM_PRI_C_SHAPING 0x080C
+#define A222_OPC_TM_PRI_P_SHAPING 0x080D
+#define A222_OPC_TM_PG_C_SHAPING 0x080E
+#define A222_OPC_TM_PG_P_SHAPING 0x080F
+#define A222_OPC_TM_PORT_SHAPING 0x0810
 #define A222_OPC_TM_PG_SCH_MODE_CFG 0x0812
 #define A222_OPC_TM_PRI_SCH_MODE_CFG 0x0813
 #define A222_OPC_TM_QS_SCH_MODE_CFG 0x0814

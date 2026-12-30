@@ -9,13 +9,13 @@
 
 _Use_decl_annotations_
 NTSTATUS EvtDeviceD0Entry(
-    _In_ WDFDEVICE Device,
+    _In_ WDFDEVICE device,
     _In_ WDF_POWER_DEVICE_STATE previousState
 ) {
-    A222_ADAPTER *adapter = A222GetDeviceContext(Device)->Adapter;
+    A222_ADAPTER *adapter = A222GetDeviceContext(device)->Adapter;
 
     TraceDebug(
-        TraceLoggingPointer(Device, "Device"),
+        TraceLoggingPointer(device, "Device"),
         TraceLoggingInt32(previousState, "PreviousState")
     );
 
@@ -31,18 +31,18 @@ NTSTATUS EvtDeviceD0Entry(
 
 _Use_decl_annotations_
 NTSTATUS EvtDeviceD0Exit(
-    _In_ WDFDEVICE Device,
-    _In_ WDF_POWER_DEVICE_STATE TargetState
+    _In_ WDFDEVICE device,
+    _In_ WDF_POWER_DEVICE_STATE targetState
 ) {
-    A222_ADAPTER *adapter = A222GetDeviceContext(Device)->Adapter;
+    A222_ADAPTER *adapter = A222GetDeviceContext(device)->Adapter;
 
     TraceDebug(
-        TraceLoggingPointer(Device, "Device"),
-        TraceLoggingInt32(TargetState, "TargetState")
+        TraceLoggingPointer(device, "Device"),
+        TraceLoggingInt32(targetState, "TargetState")
     );
 
     if (adapter != NULL && adapter->HardwareInitialized && !adapter->Suspended) {
-        BOOLEAN isFinal = (TargetState == WdfPowerDeviceD3Final) ? TRUE : FALSE;
+        BOOLEAN isFinal = (targetState == WdfPowerDeviceD3Final) ? TRUE : FALSE;
         (VOID)A222SuspendHardware(adapter, isFinal);
     } else if (adapter != NULL) {
         A222DisableAllVectors(adapter);
@@ -68,7 +68,7 @@ EvtDeviceArmWakeFromSx(
 }
 
 _Use_decl_annotations_
-void
+VOID
 EvtDeviceDisarmWakeFromSx(
     _In_ WDFDEVICE wdfDevice
 ) {

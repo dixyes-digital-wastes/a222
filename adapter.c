@@ -7,14 +7,14 @@
 #include "device.h"
 #include "hw_init.h"
 #include "queue.h"
-#include "hns3_proto.h"
+#include "a222_proto.h"
 
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv4 == HNS3_RSS_PROTO_IPV4);
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv4Options == HNS3_RSS_PROTO_IPV4_OPTIONS);
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv6 == HNS3_RSS_PROTO_IPV6);
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv6Extensions == HNS3_RSS_PROTO_IPV6_EXT);
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeTcp == HNS3_RSS_PROTO_TCP);
-C_ASSERT(NetAdapterReceiveScalingProtocolTypeUdp == HNS3_RSS_PROTO_UDP);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv4 == A222_RSS_PROTO_IPV4);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv4Options == A222_RSS_PROTO_IPV4_OPTIONS);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv6 == A222_RSS_PROTO_IPV6);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeIPv6Extensions == A222_RSS_PROTO_IPV6_EXT);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeTcp == A222_RSS_PROTO_TCP);
+C_ASSERT(NetAdapterReceiveScalingProtocolTypeUdp == A222_RSS_PROTO_UDP);
 
 static EVT_NET_ADAPTER_SET_RECEIVE_FILTER EvtSetReceiveFilter;
 static EVT_NET_ADAPTER_OFFLOAD_SET_TX_CHECKSUM EvtAdapterOffloadSetTxChecksum;
@@ -82,21 +82,21 @@ EvtAdapterCreateRxQueue(
 _Use_decl_annotations_
 static VOID EvtSetReceiveFilter(
     NETADAPTER netAdapter,
-    NETRECEIVEFILTER Handle
+    NETRECEIVEFILTER receiveFilter
 ) {
     TraceEntry(
         TraceLoggingNetAdapter(netAdapter),
-        TraceLoggingPointer(Handle, "ReceiveFilter")
+        TraceLoggingPointer(receiveFilter, "ReceiveFilter")
     );
 
     A222_ADAPTER *adapter = A222GetAdapterContext(netAdapter);
-    NET_PACKET_FILTER_FLAGS flags = NetReceiveFilterGetPacketFilter(Handle);
+    NET_PACKET_FILTER_FLAGS flags = NetReceiveFilterGetPacketFilter(receiveFilter);
     SIZE_T mcCount = 0u;
     const NET_ADAPTER_LINK_LAYER_ADDRESS *mcList = NULL;
 
     if ((flags & NetPacketFilterFlagMulticast) != 0) {
-        mcCount = NetReceiveFilterGetMulticastAddressCount(Handle);
-        mcList = NetReceiveFilterGetMulticastAddressList(Handle);
+        mcCount = NetReceiveFilterGetMulticastAddressCount(receiveFilter);
+        mcList = NetReceiveFilterGetMulticastAddressList(receiveFilter);
     }
 
     BOOLEAN mcOverflow = FALSE;
@@ -164,9 +164,9 @@ static VOID A222UpdateHwGroState(
     BOOLEAN csumV4 = ReadBooleanNoFence(&adapter->RxCsumIPv4Enabled);
     BOOLEAN csumTcp = ReadBooleanNoFence(&adapter->RxCsumTcpEnabled);
 
-    // HNS3 v2 0x0C10 has a single global gro_en bit covering both IPv4 and IPv6,
-    // and HW GRO leaves the merged TCP checksum stale (requiring RX IPv4+TCP
-    // checksum offload so tcpip.sys accepts HW-validated coalesced segments).
+    // Rev2 command 0x0C10 has a single global GRO enable bit covering both IPv4
+    // and IPv6, and HW GRO leaves the merged TCP checksum stale (requiring RX
+    // IPv4+TCP checksum offload so tcpip.sys accepts HW-validated coalesced segments).
     BOOLEAN wantHwGro = (rscV4 && rscV6 && csumV4 && csumTcp) ? TRUE : FALSE;
     if (wantHwGro != adapter->HwGroEnabled) {
         NTSTATUS status = A222SetHwGro(adapter, wantHwGro);
@@ -404,7 +404,7 @@ static NTSTATUS EvtAdapterReceiveScalingSetIndirectionEntries(
 static inline ULONG64 GetMaxSpeedBps(
     _In_ A222_ADAPTER *adapter
 ) {
-    return hns3_max_speed_bps(adapter->Config.SpeedAbility);
+    return A222MaxSpeedBps(adapter->Config.SpeedAbility);
 }
 
 _Use_decl_annotations_
@@ -421,13 +421,13 @@ VOID A222ReadRegistryConfig(
     adapter->RxVlanStripEnabled = TRUE;
     adapter->StaticVlanId = 0u;
     adapter->VlanConfigInitialized = TRUE;
-    adapter->ConfiguredFlowControl = HNS3_FLOW_CTRL_RX_TX;
+    adapter->ConfiguredFlowControl = A222_FLOW_CTRL_RX_TX;
     adapter->ConfiguredTxPause = TRUE;
     adapter->ConfiguredRxPause = TRUE;
     adapter->IntModerationEnabled = TRUE;
-    adapter->IntModerationRate = HNS3_ITR_MINIMAL;
+    adapter->IntModerationRate = A222_ITR_MINIMAL;
     adapter->IntGlRegVal = A222_INT_GL_50K_REG_VAL;
-    adapter->ConfiguredSpeedDuplex = HNS3_SPEED_DUPLEX_AUTO;
+    adapter->ConfiguredSpeedDuplex = A222_SPEED_DUPLEX_AUTO;
     adapter->FiberSpeedForced = FALSE;
     adapter->CurrentAddress = adapter->Config.MACAddress;
     adapter->OverrideAddress = FALSE;
@@ -451,7 +451,7 @@ VOID A222ReadRegistryConfig(
     NET_ADAPTER_LINK_LAYER_ADDRESS overrideAddr = { 0 };
     if (NT_SUCCESS(NetConfigurationQueryLinkLayerAddress(config, &overrideAddr))) {
         if (overrideAddr.Length == 6u &&
-            hns3_mac_addr_is_valid_unicast(overrideAddr.Address)) {
+            A222MacAddrIsValidUnicast(overrideAddr.Address)) {
             adapter->CurrentAddress = overrideAddr;
             adapter->OverrideAddress = TRUE;
             A222LogInfo(
@@ -480,13 +480,13 @@ VOID A222ReadRegistryConfig(
             if (mtu > A222_MAX_JUMBO_MTU) {
                 mtu = A222_MAX_JUMBO_MTU;
             }
-            hns3_pkt_buf_cfg_t validateCfg;
-            if (hns3_calc_pkt_buf(
+            A222PktBufCfg validateCfg;
+            if (A222CalcPacketBuffers(
                     adapter->PktBufSize,
                     adapter->TxBufSize,
                     adapter->DvBufSize,
-                    hns3_mtu_to_mps(mtu),
-                    adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
+                    A222MtuToMps(mtu),
+                    adapter->DcbSupported ? A222_TRUE : A222_FALSE,
                     &validateCfg)) {
                 adapter->ConfiguredMtu = mtu;
                 adapter->MtuSize = mtu;
@@ -540,7 +540,7 @@ VOID A222ReadRegistryConfig(
             NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
             &vlanIdName,
             &queriedVlanId)) &&
-        queriedVlanId <= HNS3_VLAN_MAX_VALID_VID) {
+        queriedVlanId <= A222_VLAN_MAX_VALID_VID) {
         staticVlanId = (USHORT)queriedVlanId;
     }
     adapter->StaticVlanId = adapter->VlanTaggingEnabled ? staticVlanId : 0u;
@@ -548,18 +548,18 @@ VOID A222ReadRegistryConfig(
 
     // *FlowControl (0=Disabled, 1=Tx, 2=Rx, 3=Rx&Tx)
     DECLARE_CONST_UNICODE_STRING(flowCtrlName, L"*FlowControl");
-    ULONG flowCtrl = HNS3_FLOW_CTRL_RX_TX;
+    ULONG flowCtrl = A222_FLOW_CTRL_RX_TX;
     if (NT_SUCCESS(NetConfigurationQueryUlong(
             config,
             NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
             &flowCtrlName,
             &flowCtrl)) &&
-        flowCtrl <= HNS3_FLOW_CTRL_RX_TX) {
+        flowCtrl <= A222_FLOW_CTRL_RX_TX) {
         adapter->ConfiguredFlowControl = flowCtrl;
     }
-    hns3_bool_t txPause = HNS3_TRUE;
-    hns3_bool_t rxPause = HNS3_TRUE;
-    hns3_flow_control_decode(adapter->ConfiguredFlowControl, &txPause, &rxPause);
+    A222Bool txPause = A222_TRUE;
+    A222Bool rxPause = A222_TRUE;
+    A222FlowControlDecode(adapter->ConfiguredFlowControl, &txPause, &rxPause);
     adapter->ConfiguredTxPause = txPause ? TRUE : FALSE;
     adapter->ConfiguredRxPause = rxPause ? TRUE : FALSE;
 
@@ -574,23 +574,23 @@ VOID A222ReadRegistryConfig(
         adapter->IntModerationEnabled = (intMod != 0u) ? TRUE : FALSE;
     }
     DECLARE_CONST_UNICODE_STRING(itrName, L"ITR");
-    ULONG itr = HNS3_ITR_MINIMAL;
+    ULONG itr = A222_ITR_MINIMAL;
     if (NT_SUCCESS(NetConfigurationQueryUlong(
             config,
             NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
             &itrName,
             &itr)) &&
-        itr <= HNS3_ITR_EXTREME) {
+        itr <= A222_ITR_EXTREME) {
         adapter->IntModerationRate = itr;
     }
-    adapter->IntGlRegVal = hns3_int_gl_reg_val_v2(
-        adapter->IntModerationEnabled ? HNS3_TRUE : HNS3_FALSE,
+    adapter->IntGlRegVal = A222IntGlRegValV2(
+        adapter->IntModerationEnabled ? A222_TRUE : A222_FALSE,
         adapter->IntModerationRate
     );
 
     // *SpeedDuplex (0=Auto, 1..4=10/100 H/F, 6=1G Full, 7=10G Full)
     DECLARE_CONST_UNICODE_STRING(speedDupName, L"*SpeedDuplex");
-    ULONG speedDup = HNS3_SPEED_DUPLEX_AUTO;
+    ULONG speedDup = A222_SPEED_DUPLEX_AUTO;
     if (NT_SUCCESS(NetConfigurationQueryUlong(
             config,
             NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
@@ -741,7 +741,7 @@ NTSTATUS AdapterStart(
             2u,
             EvtAdapterOffloadSetGso
         );
-        // HNS3 v2 TSO header limit is 480B (L2+L3+L4); max TCP header is 60B -> L2+L3 <= 420B.
+        // Rev2 TSO header limit is 480B (L2+L3+L4); max TCP header is 60B -> L2+L3 <= 420B.
         gsoCaps.Layer4HeaderOffsetLimit = 420u;
         NetAdapterOffloadSetGsoCapabilities(adapter->NetAdapter, &gsoCaps);
 
@@ -799,7 +799,7 @@ NTSTATUS AdapterStart(
     {
         NET_ADAPTER_DMA_CAPABILITIES txDmaCapabilities;
         NET_ADAPTER_DMA_CAPABILITIES_INIT(&txDmaCapabilities, adapter->DmaEnabler);
-        // Hi1620/HNS3 DMA is hardware cache-coherent; keep TX and RX DMA mappings cached.
+        // A222 DMA is hardware cache-coherent; keep TX and RX DMA mappings cached.
         txDmaCapabilities.CacheEnabled = WdfTrue;
 
         NET_ADAPTER_TX_CAPABILITIES txCapabilities;

@@ -6,7 +6,7 @@
 
 ## 1. 模块分工
 
-整体拆成两层：**纯 C 协议层**（`hns3_proto.h`，不依赖 WDK，直接在 Linux/ARM64 上跑单测）+ **KMDF 1.33 / NetAdapterCx 2.3 内核适配层**。
+整体拆成两层：**纯 C 协议层**（`a222_proto.h`，不依赖 WDK，直接在 Linux/ARM64 上跑单测）+ **KMDF 1.33 / NetAdapterCx 2.3 内核适配层**。
 
 | 文件 | 干嘛的 |
 | --- | --- |
@@ -19,7 +19,7 @@
 | `ring.c` | `A222PacketDesc` 布局、TQP TX/RX descriptor ring 与 4KB `DummyRxSink` 分配 |
 | `queue.c` | TX/RX 队列启停、zero-copy 与 64KB bounce TX、driver-managed cached RX pool 及延迟回收 |
 | `power.c` | `EvtDeviceD0Entry` / `EvtDeviceD0Exit` 入口 |
-| `hns3_proto.h` | OS 无关纯 C 算法与编解码，和 `tests/test_proto.c` 共用 |
+| `a222_proto.h` | OS 无关纯 C 算法与编解码，和 `tests/test_proto.c` 共用 |
 | `a222_magics.h` / `trace.h` | 寄存器/Opcode 常量；TraceLogging + Debug 下 `DbgPrintEx` 镜像 |
 
 ---
@@ -85,7 +85,7 @@ HNS3 v2 的 TX/RX 共用 `RING_EN`，但 NetAdapterCx 会各自独立启停：
 
 ## 5. 测试与调试
 
-- **纯 C 单元测试**：CSQ ring、Packet Buffer 分配（带实机 golden vectors）、TM shaper、checksum、TSO 8-BD 窗口、MDIO 协商、VLAN 编解码过滤、HW GRO 解码都在 `hns3_proto.h`，用 `make -C tests test test-arm64`（`-Wall -Wextra -Werror`，x86_64 + `qemu-aarch64`）回归；驱动里靠 `C_ASSERT` 锁死 descriptor 大小和枚举对齐。
+- **纯 C 单元测试**：CSQ ring、Packet Buffer 分配（带实机 golden vectors）、TM shaper、checksum、TSO 8-BD 窗口、MDIO 协商、VLAN 编解码过滤、HW GRO 解码都在 `a222_proto.h`，用 `make -C tests test test-arm64`（`-Wall -Wextra -Werror`，x86_64 + `qemu-aarch64`）回归；驱动里靠 `C_ASSERT` 锁死 descriptor 大小和枚举对齐。
 - **日志**：ETW TraceLogging Provider `A222.Trace.Provider`（`{d48b6e0c-c174-48fa-9570-bdfffbfa59e3}`）；Debug 构建同步打到 `DbgPrintEx(DPFLTR_IHVNETWORK_ID, ...)`。
 
 ---
@@ -94,4 +94,4 @@ HNS3 v2 的 TX/RX 共用 `RING_EN`，但 NetAdapterCx 会各自独立启停：
 
 Windows 11 24H2（Build 26100）里 `netadaptercx.sys` 2.5 没有暴露内核 NDKPI，而且 `tcpip.sys` 要求 NDKPI 和以太网 L2 在同一个 NDIS Miniport 上。所以后面做 RoCEv2 打算分两步：
 1. 在 `a222` 里把 HIP08 RoCEv2 硬件核心（CMQ / HEM / EQ / QP / MR）写成框架无关模块，复用 BAR2，先走独立 WDF 设备接口 / IOCTL 做 loopback 验证和可选的用户态 NDv2 DLL。
-2. 真要原生内核 SMB Direct / NDKPI 时，直接把这套硬件核心和 `hns3_proto.h` 搬到 NDIS 6.8x Miniport 壳子里。
+2. 真要原生内核 SMB Direct / NDKPI 时，直接把这套硬件核心和 `a222_proto.h` 搬到 NDIS 6.8x Miniport 壳子里。

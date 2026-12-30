@@ -5,7 +5,7 @@
 #include "device.h"
 #include "a222_magics.h"
 #include "command.h"
-#include "hns3_proto.h"
+#include "a222_proto.h"
 #include "hw_init.h"
 #include "interrupt.h"
 
@@ -203,36 +203,36 @@ typedef struct _A222NqToQsLinkCmd
     BYTE rsv2[18];
 } A222NqToQsLinkCmd;
 
-typedef struct _A222PortShappingCmd
+typedef struct _A222PortShapingCmd
 {
-    ULONG shappingPara;
+    ULONG shapingParam;
     BYTE flag;
     BYTE rsv1[3];
     ULONG rate;
     BYTE rsv2[12];
-} A222PortShappingCmd;
+} A222PortShapingCmd;
 
-typedef struct _A222PgShappingCmd
+typedef struct _A222PgShapingCmd
 {
     BYTE pgId;
     BYTE rsv1[3];
-    ULONG shappingPara;
+    ULONG shapingParam;
     BYTE flag;
     BYTE rsv2[3];
     ULONG rate;
     BYTE rsv3[8];
-} A222PgShappingCmd;
+} A222PgShapingCmd;
 
-typedef struct _A222PriShappingCmd
+typedef struct _A222PriShapingCmd
 {
     BYTE priId;
     BYTE rsv1[3];
-    ULONG shappingPara;
+    ULONG shapingParam;
     BYTE flag;
     BYTE rsv2[3];
     ULONG rate;
     BYTE rsv3[8];
-} A222PriShappingCmd;
+} A222PriShapingCmd;
 
 typedef struct _A222PgWeightCmd
 {
@@ -381,9 +381,9 @@ C_ASSERT(sizeof(A222VlanFilterPfCfgCmd) == 24);
 C_ASSERT(sizeof(A222PgToPriLinkCmd) == 24);
 C_ASSERT(sizeof(A222QsToPriLinkCmd) == 24);
 C_ASSERT(sizeof(A222NqToQsLinkCmd) == 24);
-C_ASSERT(sizeof(A222PortShappingCmd) == 24);
-C_ASSERT(sizeof(A222PgShappingCmd) == 24);
-C_ASSERT(sizeof(A222PriShappingCmd) == 24);
+C_ASSERT(sizeof(A222PortShapingCmd) == 24);
+C_ASSERT(sizeof(A222PgShapingCmd) == 24);
+C_ASSERT(sizeof(A222PriShapingCmd) == 24);
 C_ASSERT(sizeof(A222PgWeightCmd) == 24);
 C_ASSERT(sizeof(A222PriWeightCmd) == 24);
 C_ASSERT(sizeof(A222QsWeightCmd) == 24);
@@ -475,7 +475,7 @@ static NTSTATUS A222ConfigureSpeedDupEx(
     A222InitCmdDesc(&desc, A222_OPC_CONFIG_SPEED_DUP, FALSE);
 
     A222ConfigSpeedDupCmd *req = (A222ConfigSpeedDupCmd *)desc.data;
-    req->speedDup = hns3_speed_dup_byte(fwSpeed, fullDuplex ? HNS3_TRUE : HNS3_FALSE);
+    req->speedDup = A222EncodeSpeedDupByte(fwSpeed, fullDuplex ? A222_TRUE : A222_FALSE);
     req->macChangeFecEn = 0x01u;
 
     return ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -517,24 +517,24 @@ static VOID A222InitCopperPhy(
     adapter->PhyAddress = adapter->Config.PhyAddress;
 
     if (adapter->Config.MediaType != A222_MEDIA_TYPE_COPPER ||
-        adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+        adapter->PhyAddress >= A222_MDIO_MAX_PHY_ADDR) {
         return;
     }
 
     USHORT id1 = 0u;
     USHORT id2 = 0u;
-    NTSTATUS status = MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_PHYSID1, &id1);
+    NTSTATUS status = MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_PHYSID1, &id1);
     if (!NT_SUCCESS(status)) {
         A222LogError("Copper PHY probe (addr=%u PHYSID1) failed: 0x%08lx\n", adapter->PhyAddress, status);
         return;
     }
-    status = MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_PHYSID2, &id2);
+    status = MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_PHYSID2, &id2);
     if (!NT_SUCCESS(status)) {
         A222LogError("Copper PHY probe (addr=%u PHYSID2) failed: 0x%08lx\n", adapter->PhyAddress, status);
         return;
     }
 
-    if (!hns3_phy_id_valid(id1, id2)) {
+    if (!A222PhyIdValid(id1, id2)) {
         A222LogInfo("Copper PHY probe (addr=%u): no valid PHY detected (id=0x%04x:0x%04x)\n",
             adapter->PhyAddress, id1, id2);
         return;
@@ -545,29 +545,29 @@ static VOID A222InitCopperPhy(
     USHORT bmcr = 0u;
     USHORT anar = 0u;
     USHORT gbcr = 0u;
-    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, &bmcr)) &&
-        NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_ANAR, &anar)) &&
-        NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_GBCR, &gbcr))) {
-        hns3_phy_reg_plan_t plan;
-        hns3_phy_build_speed_regs(
+    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_BMCR, &bmcr)) &&
+        NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_ANAR, &anar)) &&
+        NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_GBCR, &gbcr))) {
+        A222PhyRegPlan plan;
+        A222PhyBuildSpeedRegs(
             bmcr,
             anar,
             gbcr,
             adapter->ConfiguredSpeedDuplex,
             adapter->Config.SpeedAbility,
-            adapter->ConfiguredTxPause ? HNS3_TRUE : HNS3_FALSE,
-            adapter->ConfiguredRxPause ? HNS3_TRUE : HNS3_FALSE,
+            adapter->ConfiguredTxPause ? A222_TRUE : A222_FALSE,
+            adapter->ConfiguredRxPause ? A222_TRUE : A222_FALSE,
             &plan
         );
 
-        if (plan.write_anar) {
-            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_ANAR, plan.anar);
+        if (plan.WriteAnar) {
+            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, A222_PHY_REG_ANAR, plan.Anar);
         }
-        if (plan.write_gbcr) {
-            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_GBCR, plan.gbcr);
+        if (plan.WriteGbcr) {
+            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, A222_PHY_REG_GBCR, plan.Gbcr);
         }
-        if (plan.bmcr != bmcr) {
-            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, plan.bmcr);
+        if (plan.Bmcr != bmcr) {
+            (VOID)MDIOWriteSync(adapter, adapter->PhyAddress, A222_PHY_REG_BMCR, plan.Bmcr);
         }
     }
 
@@ -584,18 +584,18 @@ static VOID A222InitCopperPhy(
 static VOID A222StopCopperPhy(
     _In_ A222_ADAPTER *adapter
 ) {
-    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= A222_MDIO_MAX_PHY_ADDR) {
         return;
     }
 
     USHORT bmcr = 0u;
-    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, HNS3_PHY_REG_BMCR, &bmcr))) {
-        if ((bmcr & HNS3_BMCR_PDOWN) == 0u) {
+    if (NT_SUCCESS(MDIOReadSync(adapter, adapter->PhyAddress, A222_PHY_REG_BMCR, &bmcr))) {
+        if ((bmcr & A222_BMCR_PDOWN) == 0u) {
             (VOID)MDIOWriteSync(
                 adapter,
                 adapter->PhyAddress,
-                HNS3_PHY_REG_BMCR,
-                (USHORT)(bmcr | HNS3_BMCR_PDOWN)
+                A222_PHY_REG_BMCR,
+                (USHORT)(bmcr | A222_BMCR_PDOWN)
             );
         }
     }
@@ -607,7 +607,7 @@ static NTSTATUS A222PollCopperPhy(
 ) {
     *phyLinkUp = FALSE;
 
-    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= HNS3_MDIO_MAX_PHY_ADDR) {
+    if (!adapter->SupportCopperPhy || adapter->PhyAddress >= A222_MDIO_MAX_PHY_ADDR) {
         *phyLinkUp = TRUE;
         return STATUS_SUCCESS;
     }
@@ -622,65 +622,65 @@ static NTSTATUS A222PollCopperPhy(
     USHORT gbsr = 0u;
 
     // Double-read BMSR because LSTATUS (bit 2) is latched-low in Clause-22 PHYs.
-    NTSTATUS status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMSR, &bmsr1);
+    NTSTATUS status = MDIOReadSync(adapter, phy, A222_PHY_REG_BMSR, &bmsr1);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMSR, &bmsr2);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_BMSR, &bmsr2);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    if ((bmsr2 & HNS3_BMSR_LSTATUS) == 0u) {
+    if ((bmsr2 & A222_BMSR_LSTATUS) == 0u) {
         adapter->PhyLinkUp = FALSE;
         *phyLinkUp = FALSE;
         return STATUS_SUCCESS;
     }
 
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_BMCR, &bmcr);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_BMCR, &bmcr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_ANAR, &anar);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_ANAR, &anar);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_ANLPAR, &anlpar);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_ANLPAR, &anlpar);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_GBCR, &gbcr);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_GBCR, &gbcr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
-    status = MDIOReadSync(adapter, phy, HNS3_PHY_REG_GBSR, &gbsr);
+    status = MDIOReadSync(adapter, phy, A222_PHY_REG_GBSR, &gbsr);
     if (!NT_SUCCESS(status)) {
         return status;
     }
 
-    hns3_phy_link_t phyLink;
-    hns3_phy_resolve_link(bmcr, bmsr2, anar, anlpar, gbcr, gbsr, &phyLink);
-    *phyLinkUp = phyLink.link_up ? TRUE : FALSE;
+    A222PhyLink phyLink;
+    A222PhyResolveLink(bmcr, bmsr2, anar, anlpar, gbcr, gbsr, &phyLink);
+    *phyLinkUp = phyLink.LinkUp ? TRUE : FALSE;
 
-    if (!phyLink.link_up) {
+    if (!phyLink.LinkUp) {
         adapter->PhyLinkUp = FALSE;
         return STATUS_SUCCESS;
     }
 
-    if (phyLink.speed_mbps > 0u) {
-        BOOLEAN fullDuplex = phyLink.full_duplex ? TRUE : FALSE;
-        // HNS3 MAC forces full duplex for >= 1000 Mbps.
-        BOOLEAN macFullDuplex = (phyLink.speed_mbps >= 1000u) ? TRUE : fullDuplex;
+    if (phyLink.SpeedMbps > 0u) {
+        BOOLEAN fullDuplex = phyLink.FullDuplex ? TRUE : FALSE;
+        // MAC forces full duplex for >= 1000 Mbps.
+        BOOLEAN macFullDuplex = (phyLink.SpeedMbps >= 1000u) ? TRUE : fullDuplex;
 
         BOOLEAN txPause = FALSE;
         BOOLEAN rxPause = FALSE;
-        BOOLEAN anEnabled = ((bmcr & HNS3_BMCR_ANENABLE) != 0u) ? TRUE : FALSE;
+        BOOLEAN anEnabled = ((bmcr & A222_BMCR_ANENABLE) != 0u) ? TRUE : FALSE;
         adapter->PhyAutonegEnabled = anEnabled;
         if (macFullDuplex) {
             if (anEnabled) {
                 // Respect negotiated IEEE 802.3 pause masked by user *FlowControl policy.
-                txPause = (phyLink.tx_pause && adapter->ConfiguredTxPause) ? TRUE : FALSE;
-                rxPause = (phyLink.rx_pause && adapter->ConfiguredRxPause) ? TRUE : FALSE;
+                txPause = (phyLink.TxPause && adapter->ConfiguredTxPause) ? TRUE : FALSE;
+                rxPause = (phyLink.RxPause && adapter->ConfiguredRxPause) ? TRUE : FALSE;
             } else {
                 // Forced full-duplex mode: apply user *FlowControl directly.
                 txPause = adapter->ConfiguredTxPause;
@@ -689,17 +689,17 @@ static NTSTATUS A222PollCopperPhy(
         }
 
         if (!adapter->PhyLinkUp ||
-            phyLink.speed_mbps != adapter->CurrentSpeedMbps ||
+            phyLink.SpeedMbps != adapter->CurrentSpeedMbps ||
             macFullDuplex != adapter->FullDuplex ||
             txPause != adapter->TxPauseEnabled ||
             rxPause != adapter->RxPauseEnabled) {
-            BYTE fwSpeed = hns3_mbps_to_fw_speed(phyLink.speed_mbps);
+            BYTE fwSpeed = A222MbpsToFwSpeed(phyLink.SpeedMbps);
             if (fwSpeed != 0xFFu) {
                 NTSTATUS spdStatus = A222ConfigureSpeedDupEx(adapter, fwSpeed, macFullDuplex);
                 if (!NT_SUCCESS(spdStatus)) {
                     A222LogError(
                         "Copper PHY: CONFIG_SPEED_DUP (%lu Mbps, dup=%u) failed: 0x%08lx\n",
-                        phyLink.speed_mbps, macFullDuplex ? 1u : 0u, spdStatus
+                        phyLink.SpeedMbps, macFullDuplex ? 1u : 0u, spdStatus
                     );
                 }
             }
@@ -709,21 +709,21 @@ static NTSTATUS A222PollCopperPhy(
                 A222LogError("Copper PHY: CONFIG_MAC_PAUSE failed: 0x%08lx\n", pauseStatus);
             }
 
-            NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, phyLink.speed_mbps);
+            NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, phyLink.SpeedMbps);
             if (!NT_SUCCESS(shaperStatus)) {
                 A222LogError("Copper PHY: port shaper (%lu Mbps) failed: 0x%08lx\n",
-                    phyLink.speed_mbps, shaperStatus);
+                    phyLink.SpeedMbps, shaperStatus);
             }
 
             adapter->PhyLinkUp = TRUE;
-            adapter->CurrentSpeedMbps = phyLink.speed_mbps;
+            adapter->CurrentSpeedMbps = phyLink.SpeedMbps;
             adapter->FullDuplex = macFullDuplex;
             adapter->TxPauseEnabled = txPause;
             adapter->RxPauseEnabled = rxPause;
 
             A222LogInfo(
                 "Copper PHY negotiated: %lu Mbps %s-duplex pause=(tx=%u rx=%u) (bmsr=0x%04x gbsr=0x%04x)\n",
-                phyLink.speed_mbps,
+                phyLink.SpeedMbps,
                 macFullDuplex ? "Full" : "Half",
                 txPause ? 1u : 0u,
                 rxPause ? 1u : 0u,
@@ -741,10 +741,10 @@ static NTSTATUS A222ConfigurePortShaper(
     _In_ ULONG speedMbps
 ) {
     A222CmdDesc desc;
-    A222InitCmdDesc(&desc, A222_OPC_TM_PORT_SHAPPING, FALSE);
+    A222InitCmdDesc(&desc, A222_OPC_TM_PORT_SHAPING, FALSE);
 
-    A222PortShappingCmd *req = (A222PortShappingCmd *)desc.data;
-    req->shappingPara = hns3_shaper_para_calc(speedMbps, A222_SHAPER_TICK_PORT);
+    A222PortShapingCmd *req = (A222PortShapingCmd *)desc.data;
+    req->shapingParam = A222CalcShaperParam(speedMbps, A222_SHAPER_TICK_PORT);
     req->flag = 0x01u;
     req->rate = speedMbps;
 
@@ -822,16 +822,16 @@ static NTSTATUS A222InitPacketBuffers(
     _In_ A222_ADAPTER *adapter,
     _In_ ULONG mps
 ) {
-    hns3_pkt_buf_cfg_t bufCfg;
-    if (!hns3_calc_pkt_buf(
+    A222PktBufCfg bufCfg;
+    if (!A222CalcPacketBuffers(
             adapter->PktBufSize,
             adapter->TxBufSize,
             adapter->DvBufSize,
             mps,
-            adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
+            adapter->DcbSupported ? A222_TRUE : A222_FALSE,
             &bufCfg)) {
         A222LogError(
-            "hns3_calc_pkt_buf failed: PktBuf=%lu TxBuf=%lu DvBuf=%lu Mps=%lu Dcb=%u\n",
+            "A222CalcPacketBuffers failed: PktBuf=%lu TxBuf=%lu DvBuf=%lu Mps=%lu Dcb=%u\n",
             adapter->PktBufSize,
             adapter->TxBufSize,
             adapter->DvBufSize,
@@ -847,7 +847,7 @@ static NTSTATUS A222InitPacketBuffers(
         A222InitCmdDesc(&desc, A222_OPC_TX_BUFF_ALLOC, FALSE);
         A222TxBuffAllocCmd *req = (A222TxBuffAllocCmd *)desc.data;
         for (ULONG i = 0u; i < A222_MAX_TC_NUM; i++) {
-            req->txPktBuff[i] = bufCfg.tx_buf_units[i];
+            req->txPktBuff[i] = bufCfg.TxBufUnits[i];
         }
         NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -861,9 +861,9 @@ static NTSTATUS A222InitPacketBuffers(
         A222InitCmdDesc(&desc, A222_OPC_RX_PRIV_BUFF_ALLOC, FALSE);
         A222RxPrivBuffCmd *req = (A222RxPrivBuffCmd *)desc.data;
         for (ULONG i = 0u; i < A222_MAX_TC_NUM; i++) {
-            req->bufNum[i] = bufCfg.rx_priv_units[i];
+            req->bufNum[i] = bufCfg.RxPrivUnits[i];
         }
-        req->sharedBuf = bufCfg.rx_shared_units;
+        req->sharedBuf = bufCfg.RxSharedUnits;
         NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
@@ -871,7 +871,7 @@ static NTSTATUS A222InitPacketBuffers(
     }
 
     // 0x0903 & 0x0904: DCB waterlines & common thresholds (2 descriptors each)
-    if (bufCfg.send_dcb_wl) {
+    if (bufCfg.SendDcbWl) {
         A222CmdDesc descs[2];
         for (ULONG d = 0u; d < 2u; d++) {
             A222InitCmdDesc(&descs[d], A222_OPC_RX_PRIV_WL_ALLOC, FALSE);
@@ -881,8 +881,8 @@ static NTSTATUS A222InitPacketBuffers(
             A222RxWlDescCmd *req = (A222RxWlDescCmd *)descs[d].data;
             for (ULONG j = 0u; j < A222_TC_NUM_ONE_DESC; j++) {
                 ULONG tcIdx = d * A222_TC_NUM_ONE_DESC + j;
-                req->wl[j].high = bufCfg.rx_priv_wl_high[tcIdx];
-                req->wl[j].low = bufCfg.rx_priv_wl_low[tcIdx];
+                req->wl[j].high = bufCfg.RxPrivWlHigh[tcIdx];
+                req->wl[j].low = bufCfg.RxPrivWlLow[tcIdx];
             }
         }
         NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 2u, 0u);
@@ -898,8 +898,8 @@ static NTSTATUS A222InitPacketBuffers(
             A222RxWlDescCmd *req = (A222RxWlDescCmd *)descs[d].data;
             for (ULONG j = 0u; j < A222_TC_NUM_ONE_DESC; j++) {
                 ULONG tcIdx = d * A222_TC_NUM_ONE_DESC + j;
-                req->wl[j].high = bufCfg.rx_com_thrd_high[tcIdx];
-                req->wl[j].low = bufCfg.rx_com_thrd_low[tcIdx];
+                req->wl[j].high = bufCfg.RxComThrdHigh[tcIdx];
+                req->wl[j].low = bufCfg.RxComThrdLow[tcIdx];
             }
         }
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, descs, 2u, 0u);
@@ -913,8 +913,8 @@ static NTSTATUS A222InitPacketBuffers(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_RX_COM_WL_ALLOC, FALSE);
         A222RxComWlCmd *req = (A222RxComWlCmd *)desc.data;
-        req->comWl.high = bufCfg.rx_com_wl_high;
-        req->comWl.low = bufCfg.rx_com_wl_low;
+        req->comWl.high = bufCfg.RxComWlHigh;
+        req->comWl.low = bufCfg.RxComWlLow;
         NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
@@ -928,27 +928,27 @@ static NTSTATUS A222InitMac(
     _In_ A222_ADAPTER *adapter
 ) {
     ULONG initialMtu = (adapter->MtuSize != 0u) ? adapter->MtuSize : A222_DEFAULT_MTU;
-    ULONG mps = hns3_mtu_to_mps(initialMtu);
+    ULONG mps = A222MtuToMps(initialMtu);
 
     // 0x0309: Speed & duplex (apply *SpeedDuplex on Fiber when valid & supported)
     BYTE initFwSpeed = adapter->Config.DefaultSpeed;
     adapter->FiberSpeedForced = FALSE;
     if (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER &&
-        adapter->ConfiguredSpeedDuplex != HNS3_SPEED_DUPLEX_AUTO) {
-        hns3_speed_duplex_plan_t speedPlan;
-        hns3_speed_duplex_resolve(
+        adapter->ConfiguredSpeedDuplex != A222_SPEED_DUPLEX_AUTO) {
+        A222SpeedDuplexPlan speedPlan;
+        A222SpeedDuplexResolve(
             adapter->ConfiguredSpeedDuplex,
             adapter->Config.MediaType,
             adapter->Config.SpeedAbility,
             adapter->Config.DefaultSpeed,
             &speedPlan
         );
-        if (speedPlan.valid && speedPlan.forced) {
-            initFwSpeed = speedPlan.fw_speed;
-            adapter->CurrentSpeedMbps = speedPlan.speed_mbps;
+        if (speedPlan.Valid && speedPlan.Forced) {
+            initFwSpeed = speedPlan.FwSpeed;
+            adapter->CurrentSpeedMbps = speedPlan.SpeedMbps;
             adapter->FiberSpeedForced = TRUE;
             A222LogInfo("Fiber *SpeedDuplex=%lu -> forcing %lu Mbps Full (fwSpeed=%u)\n",
-                adapter->ConfiguredSpeedDuplex, speedPlan.speed_mbps, initFwSpeed);
+                adapter->ConfiguredSpeedDuplex, speedPlan.SpeedMbps, initFwSpeed);
         } else {
             A222LogInfo(
                 "Fiber *SpeedDuplex=%lu unsupported for SpeedAbility=0x%04x; using Auto\n",
@@ -1031,20 +1031,20 @@ static NTSTATUS A222InitVlan(
         adapter->RxVlanStripEnabled = TRUE;
     }
 
-    // 0x1100 RMW #1: vlan_type = 0 (VF/vport 0 = PF), disable PF vport RX VLAN filter
-    // (clear HCLGE_FILTER_FE_EGRESS = 0x0A) so all VIDs 0..4094 pass to NetAdapterCx.
+    // 0x1100 RMW #1: vlanType = 0 (VF/vport 0 = PF), disable PF vport RX VLAN filter
+    // (clear A222_VLAN_FILTER_FE_EGRESS = 0x0A) so all VIDs 0..4094 pass to NetAdapterCx.
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_FILTER_CTRL, TRUE);
         A222VlanFilterCtrlCmd *req = (A222VlanFilterCtrlCmd *)desc.data;
-        req->vlanType = HNS3_VLAN_FILTER_TYPE_VF;
+        req->vlanType = A222_VLAN_FILTER_TYPE_VF;
         req->vfId = 0u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
         }
 
-        req->vlanFe &= (BYTE)(0xFFu ^ HNS3_VLAN_FILTER_FE_EGRESS);
+        req->vlanFe &= (BYTE)(0xFFu ^ A222_VLAN_FILTER_FE_EGRESS);
         A222ReuseCmdDesc(&desc, FALSE);
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -1052,20 +1052,20 @@ static NTSTATUS A222InitVlan(
         }
     }
 
-    // 0x1100 RMW #2: vlan_type = 1 (PORT), disable port RX VLAN filter
-    // (clear HCLGE_FILTER_FE_INGRESS = 0x05) so trunk/Hyper-V/802.1Q frames are not dropped.
+    // 0x1100 RMW #2: vlanType = 1 (PORT), disable port RX VLAN filter
+    // (clear A222_VLAN_FILTER_FE_INGRESS = 0x05) so trunk/Hyper-V/802.1Q frames are not dropped.
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_FILTER_CTRL, TRUE);
         A222VlanFilterCtrlCmd *req = (A222VlanFilterCtrlCmd *)desc.data;
-        req->vlanType = HNS3_VLAN_FILTER_TYPE_PORT;
+        req->vlanType = A222_VLAN_FILTER_TYPE_PORT;
         req->vfId = 0u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
         }
 
-        req->vlanFe &= (BYTE)(0xFFu ^ HNS3_VLAN_FILTER_FE_INGRESS);
+        req->vlanFe &= (BYTE)(0xFFu ^ A222_VLAN_FILTER_FE_INGRESS);
         A222ReuseCmdDesc(&desc, FALSE);
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -1106,7 +1106,7 @@ static NTSTATUS A222InitVlan(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_VLAN_PORT_TX_CFG, FALSE);
         A222VportVtagTxCfgCmd *req = (A222VportVtagTxCfgCmd *)desc.data;
-        req->vportVlanCfg = HNS3_VPORT_TX_CFG_DEF;
+        req->vportVlanCfg = A222_VPORT_TX_CFG_DEF;
         req->vfBitmap[0] = 0x01u;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -1176,7 +1176,7 @@ static NTSTATUS A222InitTmScheduling(
         }
     }
 
-    // 0x0804: PG_TO_PRI_LINK (pg=0, pri_map=0x01)
+    // 0x0804: PG_TO_PRI_LINK (pg=0, priBitMap=0x01)
     {
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_TM_PG_TO_PRI_LINK, FALSE);
@@ -1225,10 +1225,10 @@ static NTSTATUS A222InitTmScheduling(
     // 0x080E: PG C-bucket shaper
     {
         A222CmdDesc desc;
-        A222InitCmdDesc(&desc, A222_OPC_TM_PG_C_SHAPPING, FALSE);
-        A222PgShappingCmd *req = (A222PgShappingCmd *)desc.data;
+        A222InitCmdDesc(&desc, A222_OPC_TM_PG_C_SHAPING, FALSE);
+        A222PgShapingCmd *req = (A222PgShapingCmd *)desc.data;
         req->pgId = 0u;
-        req->shappingPara = A222_SHAPER_C_BUCKET_DEF;
+        req->shapingParam = A222_SHAPER_C_BUCKET_DEF;
         req->flag = 0x01u;
         req->rate = A222_MAX_TM_RATE_MBPS;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -1240,10 +1240,10 @@ static NTSTATUS A222InitTmScheduling(
     // 0x080F: PG P-bucket shaper
     {
         A222CmdDesc desc;
-        A222InitCmdDesc(&desc, A222_OPC_TM_PG_P_SHAPPING, FALSE);
-        A222PgShappingCmd *req = (A222PgShappingCmd *)desc.data;
+        A222InitCmdDesc(&desc, A222_OPC_TM_PG_P_SHAPING, FALSE);
+        A222PgShapingCmd *req = (A222PgShapingCmd *)desc.data;
         req->pgId = 0u;
-        req->shappingPara = hns3_shaper_para_calc(A222_MAX_TM_RATE_MBPS, A222_SHAPER_TICK_PG);
+        req->shapingParam = A222CalcShaperParam(A222_MAX_TM_RATE_MBPS, A222_SHAPER_TICK_PG);
         req->flag = 0x01u;
         req->rate = A222_MAX_TM_RATE_MBPS;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -1255,13 +1255,13 @@ static NTSTATUS A222InitTmScheduling(
     // 0x080C & 0x080D: PRI C/P shapers (i = 0..tcMax-1)
     for (ULONG i = 0u; i < tcMax; i++) {
         A222CmdDesc desc;
-        A222PriShappingCmd *req;
+        A222PriShapingCmd *req;
         ULONG rate = (i == 0u) ? A222_MAX_TM_RATE_MBPS : 0u;
 
-        A222InitCmdDesc(&desc, A222_OPC_TM_PRI_C_SHAPPING, FALSE);
-        req = (A222PriShappingCmd *)desc.data;
+        A222InitCmdDesc(&desc, A222_OPC_TM_PRI_C_SHAPING, FALSE);
+        req = (A222PriShapingCmd *)desc.data;
         req->priId = (BYTE)i;
-        req->shappingPara = (i == 0u) ? A222_SHAPER_C_BUCKET_DEF : 0u;
+        req->shapingParam = (i == 0u) ? A222_SHAPER_C_BUCKET_DEF : 0u;
         req->flag = 0x01u;
         req->rate = rate;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -1269,11 +1269,11 @@ static NTSTATUS A222InitTmScheduling(
             return status;
         }
 
-        A222InitCmdDesc(&desc, A222_OPC_TM_PRI_P_SHAPPING, FALSE);
-        req = (A222PriShappingCmd *)desc.data;
+        A222InitCmdDesc(&desc, A222_OPC_TM_PRI_P_SHAPING, FALSE);
+        req = (A222PriShapingCmd *)desc.data;
         req->priId = (BYTE)i;
-        req->shappingPara = (i == 0u) ?
-            hns3_shaper_para_calc(A222_MAX_TM_RATE_MBPS, A222_SHAPER_TICK_PRI) : 0u;
+        req->shapingParam = (i == 0u) ?
+            A222CalcShaperParam(A222_MAX_TM_RATE_MBPS, A222_SHAPER_TICK_PRI) : 0u;
         req->flag = 0x01u;
         req->rate = rate;
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -1471,7 +1471,7 @@ static NTSTATUS A222InitRss(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_RSS_TC_MODE, FALSE);
         A222RssTcModeCmd *req = (A222RssTcModeCmd *)desc.data;
-        req->rssTcMode[0] = hns3_encode_rss_tc_mode(HNS3_TRUE, 0u, 1u);
+        req->rssTcMode[0] = A222EncodeRssTcMode(A222_TRUE, 0u, 1u);
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
             return status;
@@ -1545,11 +1545,11 @@ static NTSTATUS A222AddMcMacAddr(
         RtlZeroMemory(descs[2].data, sizeof(descs[2].data));
     }
 
-    (VOID)hns3_mc_bitmap_update(
+    (VOID)A222McBitmapUpdate(
         (uint32_t *)descs[1].data,
         (uint32_t *)descs[2].data,
         0u,
-        HNS3_TRUE
+        A222_TRUE
     );
 
     for (ULONG i = 0u; i < 3u; i++) {
@@ -1631,14 +1631,14 @@ static NTSTATUS A222RemoveMcMacAddr(
         return STATUS_UNSUCCESSFUL;
     }
 
-    (VOID)hns3_mc_bitmap_update(
+    (VOID)A222McBitmapUpdate(
         (uint32_t *)descs[1].data,
         (uint32_t *)descs[2].data,
         0u,
-        HNS3_FALSE
+        A222_FALSE
     );
 
-    if (hns3_mc_bitmap_is_empty(
+    if (A222McBitmapIsEmpty(
             (const uint32_t *)descs[1].data,
             (const uint32_t *)descs[2].data)) {
         A222CmdDesc rmDesc;
@@ -1787,7 +1787,7 @@ static NTSTATUS A222QueryAndUpdateSfpSpeed(
         );
 
         if (resp->speedAbility == 0u) {
-            BYTE fwSpeed = hns3_mbps_to_fw_speed(resp->speed);
+            BYTE fwSpeed = A222MbpsToFwSpeed(resp->speed);
             if (fwSpeed != 0xFFu) {
                 NTSTATUS spdStatus = A222ConfigureSpeedDup(adapter, fwSpeed);
                 if (!NT_SUCCESS(spdStatus)) {
@@ -1820,7 +1820,7 @@ NTSTATUS A222UpdateHwStatsLocked(
     A222CmdDesc *descs = adapter->MacStatsDescs;
     USHORT descCount = adapter->UseLegacyMacStats ? 21u : 22u;
     USHORT opcode = adapter->UseLegacyMacStats ? A222_OPC_STATS_MAC : A222_OPC_STATS_MAC_ALL;
-    USHORT maxRegs = adapter->UseLegacyMacStats ? HNS3_MAC_STATS_LEGACY_V1 : HNS3_MAC_STATS_MAX_V1;
+    USHORT maxRegs = adapter->UseLegacyMacStats ? A222_MAC_STATS_LEGACY_V1 : A222_MAC_STATS_MAX_V1;
     USHORT fwRet = 0u;
 
     RtlZeroMemory(descs, sizeof(adapter->MacStatsDescs));
@@ -1839,7 +1839,7 @@ NTSTATUS A222UpdateHwStatsLocked(
         adapter->UseLegacyMacStats = TRUE;
         descCount = 21u;
         opcode = A222_OPC_STATS_MAC;
-        maxRegs = HNS3_MAC_STATS_LEGACY_V1;
+        maxRegs = A222_MAC_STATS_LEGACY_V1;
 
         RtlZeroMemory(descs, sizeof(adapter->MacStatsDescs));
         A222InitCmdDesc(&descs[0], opcode, TRUE);
@@ -1850,8 +1850,8 @@ NTSTATUS A222UpdateHwStatsLocked(
         return status;
     }
 
-    USHORT count = hns3_mac_stats_unpack_accumulate(
-        (const hns3_cmd_desc_t *)descs,
+    USHORT count = A222MacStatsUnpackAccumulate(
+        (const A222ProtoCmdDesc *)descs,
         descCount,
         adapter->MacStats,
         maxRegs
@@ -1890,10 +1890,10 @@ static NTSTATUS A222ReadSfpEepromChunkLocked(
     _In_ USHORT chunkLen,
     _Out_writes_bytes_(chunkLen) BYTE *dst
 ) {
-    A222CmdDesc descs[HNS3_SFP_CMD_DESC_NUM];
-    for (USHORT i = 0u; i < HNS3_SFP_CMD_DESC_NUM; i++) {
+    A222CmdDesc descs[A222_SFP_CMD_DESC_NUM];
+    for (USHORT i = 0u; i < A222_SFP_CMD_DESC_NUM; i++) {
         A222InitCmdDesc(&descs[i], A222_OPC_GET_SFP_EEPROM, TRUE);
-        if (i + 1u < HNS3_SFP_CMD_DESC_NUM) {
+        if (i + 1u < A222_SFP_CMD_DESC_NUM) {
             descs[i].flags |= A222_CMD_FLAG_NEXT;
         }
     }
@@ -1904,7 +1904,7 @@ static NTSTATUS A222ReadSfpEepromChunkLocked(
         adapter,
         &adapter->CSQ,
         descs,
-        HNS3_SFP_CMD_DESC_NUM,
+        A222_SFP_CMD_DESC_NUM,
         30u,
         TRUE,
         &fwRet
@@ -1916,8 +1916,8 @@ static NTSTATUS A222ReadSfpEepromChunkLocked(
         return STATUS_NOT_SUPPORTED;
     }
 
-    USHORT copied = hns3_sfp_eeprom_unpack_chunk(
-        (const hns3_cmd_desc_t *)descs,
+    USHORT copied = A222SfpEepromUnpackChunk(
+        (const A222ProtoCmdDesc *)descs,
         dst,
         chunkLen,
         chunkLen
@@ -1975,7 +1975,7 @@ NTSTATUS A222ReadSfpEepromLocked(
         return status;
     }
 
-    USHORT totalLen = hns3_sfp_eeprom_expected_len(idHdr[0]);
+    USHORT totalLen = A222SfpEepromExpectedLen(idHdr[0]);
     if (totalLen > bufCap) {
         totalLen = bufCap;
     }
@@ -1983,7 +1983,7 @@ NTSTATUS A222ReadSfpEepromLocked(
     USHORT offset = 0u;
     while (offset < totalLen) {
         USHORT rem = (USHORT)(totalLen - offset);
-        USHORT chunk = (rem > HNS3_SFP_MAX_CHUNK_LEN) ? (USHORT)HNS3_SFP_MAX_CHUNK_LEN : rem;
+        USHORT chunk = (rem > A222_SFP_MAX_CHUNK_LEN) ? (USHORT)A222_SFP_MAX_CHUNK_LEN : rem;
         status = A222ReadSfpEepromChunkLocked(adapter, offset, chunk, buf + offset);
         if (!NT_SUCCESS(status)) {
             A222LogError(
@@ -2023,52 +2023,52 @@ static __declspec(noinline) VOID A222LogSfpSummaryLocked(
         return;
     }
 
-    hns3_sfp_parsed_t sfp;
-    if (!hns3_sfp_parse_sff8472(adapter->SfpEepromCache, eepromLen, &sfp)) {
+    A222SfpParsed sfp;
+    if (!A222SfpParseSff8472(adapter->SfpEepromCache, eepromLen, &sfp)) {
         return;
     }
 
-    if (sfp.ddm_valid) {
-        const char *tempSign = (sfp.temp_millic < 0) ? "-" : "";
-        ULONG absTemp = (ULONG)((sfp.temp_millic < 0) ? -sfp.temp_millic : sfp.temp_millic);
+    if (sfp.DdmValid) {
+        const char *tempSign = (sfp.TempMilliC < 0) ? "-" : "";
+        ULONG absTemp = (ULONG)((sfp.TempMilliC < 0) ? -sfp.TempMilliC : sfp.TempMilliC);
         A222LogInfo(
             "SFP module: %s %s rev=%s SN=%s %uMb/s %unm DDM: Temp=%s%lu.%luC Vcc=%u.%02uV Bias=%u.%02umA Tx=%u.%uuW Rx=%u.%uuW\n",
-            sfp.vendor_name,
-            sfp.part_number,
-            sfp.vendor_rev,
-            sfp.serial_number,
-            sfp.nominal_bitrate_mbps,
-            sfp.wavelength_nm,
+            sfp.VendorName,
+            sfp.PartNumber,
+            sfp.VendorRev,
+            sfp.SerialNumber,
+            sfp.NominalBitrateMbps,
+            sfp.WavelengthNm,
             tempSign,
             absTemp / 1000u,
             (absTemp % 1000u) / 100u,
-            sfp.vcc_uv / 1000000u,
-            (sfp.vcc_uv % 1000000u) / 10000u,
-            sfp.tx_bias_ua / 1000u,
-            (sfp.tx_bias_ua % 1000u) / 10u,
-            sfp.tx_power_01uw / 10u,
-            sfp.tx_power_01uw % 10u,
-            sfp.rx_power_01uw / 10u,
-            sfp.rx_power_01uw % 10u
+            sfp.VccUv / 1000000u,
+            (sfp.VccUv % 1000000u) / 10000u,
+            sfp.TxBiasUa / 1000u,
+            (sfp.TxBiasUa % 1000u) / 10u,
+            sfp.TxPowerTenthUw / 10u,
+            sfp.TxPowerTenthUw % 10u,
+            sfp.RxPowerTenthUw / 10u,
+            sfp.RxPowerTenthUw % 10u
         );
-    } else if (sfp.wavelength_nm > 0u) {
+    } else if (sfp.WavelengthNm > 0u) {
         A222LogInfo(
             "SFP module: %s %s rev=%s SN=%s %uMb/s %unm (no internal-cal SFF-8472 DDM)\n",
-            sfp.vendor_name,
-            sfp.part_number,
-            sfp.vendor_rev,
-            sfp.serial_number,
-            sfp.nominal_bitrate_mbps,
-            sfp.wavelength_nm
+            sfp.VendorName,
+            sfp.PartNumber,
+            sfp.VendorRev,
+            sfp.SerialNumber,
+            sfp.NominalBitrateMbps,
+            sfp.WavelengthNm
         );
     } else {
         A222LogInfo(
             "SFP module: %s %s rev=%s SN=%s %uMb/s Copper DAC (no DDM)\n",
-            sfp.vendor_name,
-            sfp.part_number,
-            sfp.vendor_rev,
-            sfp.serial_number,
-            sfp.nominal_bitrate_mbps
+            sfp.VendorName,
+            sfp.PartNumber,
+            sfp.VendorRev,
+            sfp.SerialNumber,
+            sfp.NominalBitrateMbps
         );
     }
 }
@@ -2083,7 +2083,7 @@ NTSTATUS A222InitHardwarePf(
 
     NTSTATUS status = STATUS_SUCCESS;
 
-    ULONG initialSpeed = hns3_fw_speed_to_mbps(adapter->Config.DefaultSpeed);
+    ULONG initialSpeed = A222FwSpeedToMbps(adapter->Config.DefaultSpeed);
     if (initialSpeed == 0u) {
         initialSpeed = 1000u;
     }
@@ -2517,16 +2517,16 @@ NTSTATUS A222SetMtu(
         mtuSize = A222_MAX_JUMBO_MTU;
     }
 
-    ULONG mps = hns3_mtu_to_mps(mtuSize);
+    ULONG mps = A222MtuToMps(mtuSize);
 
     // Pre-validate packet buffer geometry before modifying HW max frame size.
-    hns3_pkt_buf_cfg_t validateCfg;
-    if (!hns3_calc_pkt_buf(
+    A222PktBufCfg validateCfg;
+    if (!A222CalcPacketBuffers(
             adapter->PktBufSize,
             adapter->TxBufSize,
             adapter->DvBufSize,
             mps,
-            adapter->DcbSupported ? HNS3_TRUE : HNS3_FALSE,
+            adapter->DcbSupported ? A222_TRUE : A222_FALSE,
             &validateCfg)) {
         A222LogError("A222SetMtu: unsupported mps=%lu for HW packet buffers\n", mps);
         status = STATUS_INVALID_PARAMETER;
@@ -2550,7 +2550,7 @@ NTSTATUS A222SetMtu(
         A222LogError("A222SetMtu: packet buffer update (mps=%lu) failed: 0x%08lx\n", mps, status);
         // Best-effort rollback of 0x0308 to the previous MTU's MPS so HW stays consistent.
         ULONG prevMtu = (adapter->MtuSize != 0u) ? adapter->MtuSize : A222_DEFAULT_MTU;
-        ULONG prevMps = hns3_mtu_to_mps(prevMtu);
+        ULONG prevMps = A222MtuToMps(prevMtu);
         A222InitCmdDesc(&desc, A222_OPC_CONFIG_MAX_FRM_SIZE, FALSE);
         req = (A222ConfigMaxFrmSizeCmd *)desc.data;
         req->maxFrmSize = (USHORT)prevMps;
@@ -2591,7 +2591,7 @@ NTSTATUS A222SetRxVlanStrip(
     A222CmdDesc desc;
     A222InitCmdDesc(&desc, A222_OPC_VLAN_PORT_RX_CFG, FALSE);
     A222VportVtagRxCfgCmd *req = (A222VportVtagRxCfgCmd *)desc.data;
-    req->vportVlanCfg = enable ? HNS3_VPORT_RX_STRIP_TAG2 : 0x00u;
+    req->vportVlanCfg = enable ? A222_VPORT_RX_STRIP_TAG2 : 0x00u;
     req->vfBitmap[0] = 0x01u;
 
     NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
@@ -2836,7 +2836,7 @@ NTSTATUS A222SetRssConfig(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_RSS_TC_MODE, FALSE);
         A222RssTcModeCmd *req = (A222RssTcModeCmd *)desc.data;
-        req->rssTcMode[0] = hns3_encode_rss_tc_mode(HNS3_TRUE, 0u, 1u);
+        req->rssTcMode[0] = A222EncodeRssTcMode(A222_TRUE, 0u, 1u);
 
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -2862,20 +2862,20 @@ NTSTATUS A222SetRssConfig(
 
     // 0x0D02: Program input tuples from protocolType
     {
-        hns3_rss_tuples_t tuples;
-        hns3_rss_build_tuples(protocolType, &tuples);
+        A222RssTuples tuples;
+        A222RssBuildTuples(protocolType, &tuples);
 
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_RSS_INPUT_TUPLE, FALSE);
         A222RssInputTupleCmd *req = (A222RssInputTupleCmd *)desc.data;
-        req->ipv4TcpEn = tuples.ipv4_tcp_en;
-        req->ipv4UdpEn = tuples.ipv4_udp_en;
-        req->ipv4SctpEn = tuples.ipv4_sctp_en;
-        req->ipv4FragmentEn = tuples.ipv4_fragment_en;
-        req->ipv6TcpEn = tuples.ipv6_tcp_en;
-        req->ipv6UdpEn = tuples.ipv6_udp_en;
-        req->ipv6SctpEn = tuples.ipv6_sctp_en;
-        req->ipv6FragmentEn = tuples.ipv6_fragment_en;
+        req->ipv4TcpEn = tuples.Ipv4TcpEn;
+        req->ipv4UdpEn = tuples.Ipv4UdpEn;
+        req->ipv4SctpEn = tuples.Ipv4SctpEn;
+        req->ipv4FragmentEn = tuples.Ipv4FragmentEn;
+        req->ipv6TcpEn = tuples.Ipv6TcpEn;
+        req->ipv6UdpEn = tuples.Ipv6UdpEn;
+        req->ipv6SctpEn = tuples.Ipv6SctpEn;
+        req->ipv6FragmentEn = tuples.Ipv6FragmentEn;
 
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -2889,7 +2889,7 @@ NTSTATUS A222SetRssConfig(
         A222CmdDesc desc;
         A222InitCmdDesc(&desc, A222_OPC_RSS_TC_MODE, FALSE);
         A222RssTcModeCmd *req = (A222RssTcModeCmd *)desc.data;
-        req->rssTcMode[0] = hns3_encode_rss_tc_mode(HNS3_TRUE, 0u, activeQueues);
+        req->rssTcMode[0] = A222EncodeRssTcMode(A222_TRUE, 0u, activeQueues);
 
         status = ExecuteCommandsSync(adapter, &adapter->CSQ, &desc, 1u, 0u);
         if (!NT_SUCCESS(status)) {
@@ -3261,7 +3261,7 @@ static VOID EvtResetRecoveryWorkItem(
         return;
     }
 
-    ULONG resetType = hns3_misc_reset_classify(resetBits);
+    ULONG resetType = A222MiscResetClassify(resetBits);
     A222LogError(
         "Async HW reset detected (intSts=0x%08lx type=%lu); executing handshake and device restart\n",
         resetBits,
@@ -3315,7 +3315,7 @@ static VOID EvtResetRecoveryWorkItem(
     adapter->PhyLinkUp = FALSE;
 
     // IMP reset requires 5ms delay before clearing 0x20700 and signalling 0x20600.
-    if (resetType == HNS3_RESET_IMP) {
+    if (resetType == A222_RESET_IMP) {
         LARGE_INTEGER impDelay;
         impDelay.QuadPart = -50000LL; // 5ms
         KeDelayExecutionThread(KernelMode, FALSE, &impDelay);
@@ -3338,7 +3338,7 @@ static VOID EvtResetRecoveryWorkItem(
     // Wait for hardware reset to finish, re-init CSQ, notify IMP (0x0026), and clear SW_RST_RDY.
     if (A222WaitHwResetDone(adapter, 10000u)) {
         if (NT_SUCCESS(ReinitCommandQueue(adapter))) {
-            if (resetType == HNS3_RESET_IMP || resetType == HNS3_RESET_GLOBAL) {
+            if (resetType == A222_RESET_IMP || resetType == A222_RESET_GLOBAL) {
                 (VOID)SendPfResetDoneSync(adapter);
             }
         }
@@ -3418,7 +3418,7 @@ NTSTATUS A222SuspendHardware(
     }
 
     A222LogInfo(
-        "Suspending HNS3 hardware (D0 -> %s)\n",
+        "Suspending A222 hardware (D0 -> %s)\n",
         isFinalPowerDown ? "D3Final" : "D3"
     );
 
@@ -3483,7 +3483,7 @@ NTSTATUS A222ResumeHardware(
         return STATUS_INVALID_DEVICE_STATE;
     }
 
-    A222LogInfo("Resuming HNS3 hardware (D3 -> D0)\n");
+    A222LogInfo("Resuming A222 hardware (D3 -> D0)\n");
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
 
@@ -3596,7 +3596,7 @@ NTSTATUS A222ResumeHardware(
         goto done;
     }
 
-    A222LogInfo("HNS3 hardware resume complete (MTU=%lu MC=%lu RSS=%u GRO=%u)\n",
+    A222LogInfo("A222 hardware resume complete (MTU=%lu MC=%lu RSS=%u GRO=%u)\n",
         adapter->MtuSize, savedMcCount, savedRssEnabled ? 1u : 0u, adapter->HwGroEnabled ? 1u : 0u);
     goto done;
 
