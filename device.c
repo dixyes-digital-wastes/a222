@@ -706,6 +706,16 @@ static NTSTATUS ReleaseHardware(
         if (dmaEnabler != NULL) {
             WdfObjectDelete(dmaEnabler);
         }
+        adapter->DummyRxSinkPa.QuadPart = 0;
+
+        WDFMEMORY tqpMem = (WDFMEMORY)InterlockedExchangePointer(
+            (PVOID volatile *)&adapter->TqpArrayMemory,
+            NULL
+        );
+        adapter->TQPs = NULL;
+        if (tqpMem != NULL) {
+            WdfObjectDelete(tqpMem);
+        }
     }
     if (adapter->ConfRegBase != NULL) {
         MmUnmapIoSpace(adapter->ConfRegBase, A222_CONF_REG_SIZE);

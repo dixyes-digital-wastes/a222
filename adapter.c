@@ -623,7 +623,7 @@ NTSTATUS AdapterStart(
         NET_ADAPTER_TX_CAPABILITIES_INIT_FOR_DMA(
             &txCapabilities,
             &txDmaCapabilities,
-            1);
+            adapter->ActiveQueueCount);
 
         txCapabilities.FragmentRingNumberOfElementsHint = 1024;
         txCapabilities.MaximumNumberOfFragments = A222_MAX_TSO_BD_NUM;

@@ -61,6 +61,7 @@ AllocateTQPs(
         );
         goto out;
     }
+    adapter->TqpArrayMemory = memory;
     RtlZeroMemory(adapter->TQPs, tqpArrayBytes);
 
     void *va;
@@ -99,6 +100,22 @@ AllocateTQPs(
         tqp->TxDescAddr.QuadPart = pa.QuadPart + (LONGLONG)txOffset;
         tqp->RxDescAddr.QuadPart = pa.QuadPart + (LONGLONG)rxOffset;
     }
+
+    // Allocate a single 4KB sink page for parking RX rings on TX-only TQPs
+    // (HNS3 v2 shares RING_EN_REG between TX and RX of each TQP).
+    WDFCOMMONBUFFER dummyRxBuf = NULL;
+    status = WdfCommonBufferCreate(
+        adapter->DmaEnabler,
+        A222_RX_BUF_SIZE_4K,
+        WDF_NO_OBJECT_ATTRIBUTES,
+        &dummyRxBuf
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("WdfCommonBufferCreate for DummyRxSink failed: 0x%08lx\n", status);
+        goto out;
+    }
+    RtlZeroMemory(WdfCommonBufferGetAlignedVirtualAddress(dummyRxBuf), A222_RX_BUF_SIZE_4K);
+    adapter->DummyRxSinkPa = WdfCommonBufferGetAlignedLogicalAddress(dummyRxBuf);
 
     A222LogInfo(
         "Allocated %u TQPs (%u descs/ring, %llu bytes)\n",

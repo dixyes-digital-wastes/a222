@@ -58,7 +58,9 @@ typedef struct _A222_ADAPTER
     ULONG CurrentSpeedMbps;
 
     // Handle to Tx and Rx Queues
+    WDFMEMORY TqpArrayMemory;
     A222TQP *TQPs;
+    PHYSICAL_ADDRESS DummyRxSinkPa;
     KSPIN_LOCK RingStateLock;
     KMUTEX MacStateLock;
     A222_TX_QUEUE *TxQueues[A222_MAX_QUEUES];

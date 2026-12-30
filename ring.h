@@ -79,8 +79,10 @@ typedef struct _A222TQP {
     PHYSICAL_ADDRESS RxDescAddr;
     USHORT TxDescCount;
     USHORT RxDescCount;
+    USHORT HwTxNextToUse;
     BOOLEAN TxStarted;
     BOOLEAN RxStarted;
+    BOOLEAN RxParked;
     BOOLEAN RingEnabled;
     BOOLEAN VectorBound;
     ULONG DeferredTxDoorbell;

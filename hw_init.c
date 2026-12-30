@@ -2842,6 +2842,8 @@ static VOID EvtResetRecoveryWorkItem(
                 (VOID)A222ReadReg(adapter, tqpOff + A222_RING_EN_REG);
             }
             tqp->RingEnabled = FALSE;
+            tqp->RxParked = FALSE;
+            tqp->HwTxNextToUse = 0u;
             tqp->DeferredTxDoorbell = 0u;
             KeReleaseSpinLock(&tqp->Lock, oldIrql);
         }

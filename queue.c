@@ -177,6 +177,28 @@ static VOID A222ProgramTxRingRegs(
     A222WriteReg(adapter, tqpOffset + A222_TQP_TX_RING_TC_REG, 0u);
 }
 
+// Park RX ring onto DummyRxSinkPa across the entire allocated RX descriptor ring
+// so re-enabling shared RING_EN_REG for an active peer TX queue after RX teardown
+// can never DMA into returned OS pages regardless of HW RX_RING_TAIL.
+static VOID A222ProgramRxRingParked(
+    _In_ A222_ADAPTER *adapter,
+    _In_ USHORT tqpId
+) {
+    A222TQP *tqp = &adapter->TQPs[tqpId];
+    USHORT totalDescs = adapter->Config.TQPDescNum;
+
+    for (USHORT i = 0u; i < totalDescs; i++) {
+        tqp->RxDesc[i].addr = (UINT64)adapter->DummyRxSinkPa.QuadPart;
+        tqp->RxDesc[i].rx.BDBaseInfo = 0u;
+    }
+    KeMemoryBarrier();
+
+    // Do NOT shrink RX_RING_BD_NUM_REG or advance RX_RING_HEAD_REG while skipping
+    // 0x0B22: HW's existing RX_RING_TAIL stays in-bounds, every slot points safely
+    // to DummyRxSinkPa, and FBDNUM naturally drains to 0 without further RX DMA.
+    tqp->RxParked = TRUE;
+}
+
 static VOID A222EnsureVectorBound(
     _In_ A222_ADAPTER *adapter,
     _In_ USHORT tqpId
@@ -211,7 +233,8 @@ static VOID A222EnsureVectorBound(
 
 static VOID A222DisableSharedTqpRing(
     _In_ A222_ADAPTER *adapter,
-    _In_ USHORT tqpId
+    _In_ USHORT tqpId,
+    _In_ BOOLEAN clearDeferredTx
 ) {
     if (adapter == NULL || adapter->TQPs == NULL || tqpId >= adapter->TQPNum) {
         return;
@@ -230,7 +253,9 @@ static VOID A222DisableSharedTqpRing(
         }
     }
     tqp->RingEnabled = FALSE;
-    tqp->DeferredTxDoorbell = 0u;
+    if (clearDeferredTx || !tqp->TxStarted) {
+        tqp->DeferredTxDoorbell = 0u;
+    }
     KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
     A222SetDataVectorMask(adapter, A222TqpVectorId(tqpId), FALSE);
@@ -252,6 +277,9 @@ static VOID A222FinalizeTqpTeardown(
     if (!NT_SUCCESS(status)) {
         A222LogError("ResetTQPCompleteSync(tqp=%u) failed: 0x%08lx\n", tqpId, status);
     }
+
+    tqp->HwTxNextToUse = 0u;
+    tqp->RxParked = FALSE;
 
     if (tqp->VectorBound) {
         ULONG vecId = A222TqpVectorId(tqpId);
@@ -719,6 +747,12 @@ static VOID EvtTxQueueStart(
     BOOLEAN ringAlreadyEnabled = tqp->RingEnabled;
     if (!ringAlreadyEnabled) {
         A222ProgramTxRingRegs(adapter, tx->TqpId, tx->DescCount);
+        tqp->HwTxNextToUse = 0u;
+    } else {
+        // Peer RX queue is already running on this TQP (no 0x0B22 reset); resume
+        // TX SW indices at hardware's current TX HEAD/TAIL.
+        tx->NextToUse = tqp->HwTxNextToUse;
+        tx->NextToClean = tqp->HwTxNextToUse;
     }
     tqp->TxDescCount = tx->DescCount;
     tqp->TxStarted = TRUE;
@@ -1455,8 +1489,83 @@ static VOID EvtTxQueueCancel(
 
     InterlockedExchange(&tx->NotificationArmed, 0);
 
-    // Stop HW DMA before returning in-flight TX buffers to NetAdapterCx.
-    A222DisableSharedTqpRing(tx->Adapter, tx->TqpId);
+    // On HNS3 v2, RING_EN_REG is shared with RX[TqpId]. If RX is still started,
+    // wait for in-flight TX BDs to drain instead of stopping RX DMA.
+    A222_ADAPTER *adapter = tx->Adapter;
+    A222TQP *tqp = (adapter != NULL && adapter->TQPs != NULL) ? &adapter->TQPs[tx->TqpId] : NULL;
+    BOOLEAN rxStillStarted = FALSE;
+    BOOLEAN ringEnabled = FALSE;
+    if (tqp != NULL) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&tqp->Lock, &oldIrql);
+        rxStillStarted = tqp->RxStarted;
+        ringEnabled = tqp->RingEnabled;
+        if (!ringEnabled) {
+            // Ring never enabled yet: cancel any un-rung deferred TX doorbells so HW
+            // TX HEAD never advances past tx->NextToClean.
+            tqp->DeferredTxDoorbell = 0u;
+        }
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
+    }
+
+    BOOLEAN needDeviceRestart = FALSE;
+
+    if (!rxStillStarted || tqp == NULL || adapter->ConfRegBase == NULL) {
+        A222DisableSharedTqpRing(adapter, tx->TqpId, TRUE);
+    } else if (!ringEnabled) {
+        // Un-rung descriptors in [NextToClean, NextToUse): clear VLD so they are
+        // never transmitted and roll back NextToUse to match HW TX HEAD.
+        USHORT idx = tx->NextToClean;
+        while (idx != tx->NextToUse) {
+            RtlZeroMemory(&tqp->TxDesc[idx], sizeof(A222PacketDesc));
+            idx = hns3_ring_advance(idx, 1u, tx->DescCount);
+        }
+        KeMemoryBarrier();
+        tx->NextToUse = tx->NextToClean;
+    } else {
+        BOOLEAN drained = TRUE;
+        // Spin briefly (up to 50us), then sleep in 1ms steps at PASSIVE_LEVEL up to 5ms.
+        for (ULONG waitStep = 0u; waitStep < 10u; waitStep++) {
+            KeMemoryBarrier();
+            drained = TRUE;
+            USHORT idx = tx->NextToClean;
+            while (idx != tx->NextToUse) {
+                USHORT flags = ReadUShortNoFence(&tqp->TxDesc[idx].tx.bdtp_fe_sc_vld_ra_ri);
+                if (!hns3_tx_bd_is_done(flags)) {
+                    drained = FALSE;
+                    break;
+                }
+                idx = hns3_ring_advance(idx, 1u, tx->DescCount);
+            }
+            if (drained) {
+                break;
+            }
+            if (waitStep < 5u) {
+                KeStallExecutionProcessor(10u);
+            } else if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                LARGE_INTEGER delay1ms;
+                delay1ms.QuadPart = -10000LL;
+                KeDelayExecutionThread(KernelMode, FALSE, &delay1ms);
+            } else {
+                break;
+            }
+        }
+        if (!drained) {
+            A222LogError(
+                "EvtTxQueueCancel: TX queue %u drain timeout while RX active; requesting adapter restart\n",
+                tx->TqpId
+            );
+            A222DisableSharedTqpRing(adapter, tx->TqpId, TRUE);
+            needDeviceRestart = TRUE;
+        }
+    }
+
+    if (tqp != NULL) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&tqp->Lock, &oldIrql);
+        tqp->HwTxNextToUse = tx->NextToUse;
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
+    }
 
     pr->BeginIndex = pr->EndIndex;
     pr->NextIndex = pr->EndIndex;
@@ -1467,6 +1576,10 @@ static VOID EvtTxQueueCancel(
     tx->BounceInUseMask = 0u;
     if (tx->PacketBounceSlot != NULL) {
         RtlFillMemory(tx->PacketBounceSlot, (SIZE_T)tx->PacketRingSize * sizeof(UCHAR), A222_TX_NO_BOUNCE_SLOT);
+    }
+
+    if (needDeviceRestart && adapter->WdfDevice != NULL) {
+        WdfDeviceSetFailed(adapter->WdfDevice, WdfDeviceFailedAttemptRestart);
     }
 }
 
@@ -1502,7 +1615,9 @@ static VOID EvtTxQueueStop(
     tqp->TxStarted = FALSE;
     tqp->DeferredTxDoorbell = 0u;
     rxStillStarted = tqp->RxStarted;
-    if (!rxStillStarted) {
+    if (rxStillStarted) {
+        tqp->HwTxNextToUse = tx->NextToUse;
+    } else {
         if (adapter->ConfRegBase != NULL) {
             ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
             if ((en & 1u) != 0u) {
@@ -1511,6 +1626,7 @@ static VOID EvtTxQueueStop(
             }
         }
         tqp->RingEnabled = FALSE;
+        tqp->RxParked = FALSE;
     }
     KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
@@ -1769,15 +1885,6 @@ static VOID EvtRxQueueStart(
     rx->DropUntilFe = FALSE;
     InterlockedExchange(&rx->NotificationArmed, 0);
 
-    RtlZeroMemory(tqp->RxDesc, (SIZE_T)rx->DescCount * sizeof(A222PacketDesc));
-    KeMemoryBarrier();
-
-    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_L, tqp->RxDescAddr.LowPart);
-    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_H, (ULONG)tqp->RxDescAddr.HighPart);
-    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_NUM_REG, (ULONG)(rx->DescCount / 8u - 1u));
-    A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_LEN_REG, rx->RxBdLenType);
-    // Do NOT write RX_RING_HEAD_REG at init: after TQP reset, HW sets FBDNUM = BD_NUM.
-
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
 
     A222EnsureVectorBound(adapter, rx->TqpId);
@@ -1804,16 +1911,44 @@ static VOID EvtRxQueueStart(
     KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
 
     USHORT txDescCount = A222ComputeTxDescCount(adapter);
+    BOOLEAN parkedRestartNeeded = FALSE;
     KeAcquireSpinLock(&tqp->Lock, &oldIrql);
-    if (!tqp->TxStarted && !tqp->RingEnabled && txDescCount >= A222_MIN_TQP_DESC_NUM) {
-        A222ProgramTxRingRegs(adapter, rx->TqpId, txDescCount);
-        tqp->TxDescCount = txDescCount;
+    if (tqp->RxParked) {
+        // RX was parked while peer TX stayed active; HW RX_RING_TAIL / FBDNUM cannot
+        // be reset independently of active TX without 0x0B22, so request a clean restart.
+        parkedRestartNeeded = TRUE;
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
+    } else {
+        RtlZeroMemory(tqp->RxDesc, (SIZE_T)rx->DescCount * sizeof(A222PacketDesc));
+        KeMemoryBarrier();
+        A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_L, tqp->RxDescAddr.LowPart);
+        A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BASEADDR_REG_H, (ULONG)tqp->RxDescAddr.HighPart);
+        A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_NUM_REG, (ULONG)(rx->DescCount / 8u - 1u));
+        A222WriteReg(adapter, tqpOffset + A222_TQP_RX_RING_BD_LEN_REG, rx->RxBdLenType);
+        // Do NOT write RX_RING_HEAD_REG at init: after TQP reset, HW sets FBDNUM = BD_NUM.
+
+        if (!tqp->TxStarted && !tqp->RingEnabled && txDescCount >= A222_MIN_TQP_DESC_NUM) {
+            A222ProgramTxRingRegs(adapter, rx->TqpId, txDescCount);
+            tqp->TxDescCount = txDescCount;
+            tqp->HwTxNextToUse = 0u;
+        }
+        tqp->RxDescCount = rx->DescCount;
+        tqp->RxStarted = TRUE;
+        KeReleaseSpinLock(&tqp->Lock, oldIrql);
     }
-    tqp->RxDescCount = rx->DescCount;
-    tqp->RxStarted = TRUE;
-    KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
     KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+    if (parkedRestartNeeded) {
+        A222LogError(
+            "EvtRxQueueStart: TQP %u RX was parked under active TX; requesting clean restart\n",
+            rx->TqpId
+        );
+        if (adapter->WdfDevice != NULL) {
+            WdfDeviceSetFailed(adapter->WdfDevice, WdfDeviceFailedAttemptRestart);
+        }
+        return;
+    }
 
     A222LogInfo(
         "RX queue %u started: descCount=%u rxBuf=%u bdType=%lu rxPa=0x%016llx\n",
@@ -2265,8 +2400,9 @@ static VOID EvtRxQueueCancel(
 
     InterlockedExchange(&rx->NotificationArmed, 0);
 
-    // Stop HW DMA before returning posted RX buffers to NetAdapterCx.
-    A222DisableSharedTqpRing(rx->Adapter, rx->TqpId);
+    // Stop HW DMA before returning posted RX buffers to NetAdapterCx; preserve
+    // any deferred TX doorbell if the peer TX queue is still started.
+    A222DisableSharedTqpRing(rx->Adapter, rx->TqpId, FALSE);
 
     // Mark all remaining packet slots as ignored and return all fragments.
     while (pr->BeginIndex != pr->EndIndex) {
@@ -2315,9 +2451,10 @@ static VOID EvtRxQueueStop(
 
     KeAcquireSpinLock(&tqp->Lock, &oldIrql);
     tqp->RxStarted = FALSE;
-    tqp->DeferredTxDoorbell = 0u;
     txStillStarted = tqp->TxStarted;
+    BOOLEAN reenabledForTxOnly = FALSE;
     if (!txStillStarted) {
+        tqp->DeferredTxDoorbell = 0u;
         if (adapter->ConfRegBase != NULL) {
             ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
             if ((en & 1u) != 0u) {
@@ -2326,11 +2463,28 @@ static VOID EvtRxQueueStop(
             }
         }
         tqp->RingEnabled = FALSE;
+        tqp->RxParked = FALSE;
+    } else if (!tqp->RingEnabled &&
+               adapter->ConfRegBase != NULL &&
+               adapter->DummyRxSinkPa.QuadPart != 0) {
+        // EvtRxQueueCancel disabled RING_EN_REG before returning RX buffers; park RX
+        // onto DummyRxSinkPa and re-enable shared RING_EN_REG so TX[TqpId] keeps running.
+        A222ProgramRxRingParked(adapter, rx->TqpId);
+        ULONG en = A222ReadReg(adapter, tqpOffset + A222_RING_EN_REG);
+        A222WriteReg(adapter, tqpOffset + A222_RING_EN_REG, en | 1u);
+        tqp->RingEnabled = TRUE;
+        if (tqp->DeferredTxDoorbell > 0u) {
+            A222WriteReg(adapter, tqpOffset + A222_TQP_TX_RING_TAIL_REG, tqp->DeferredTxDoorbell);
+            tqp->DeferredTxDoorbell = 0u;
+        }
+        reenabledForTxOnly = TRUE;
     }
     KeReleaseSpinLock(&tqp->Lock, oldIrql);
 
     if (!txStillStarted) {
         A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), FALSE);
+    } else if (reenabledForTxOnly) {
+        A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), TRUE);
     }
     KeFlushQueuedDpcs();
 
