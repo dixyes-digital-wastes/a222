@@ -8,6 +8,8 @@ typedef UINT8   uint8_t;
 typedef UINT16  uint16_t;
 typedef UINT32  uint32_t;
 typedef UINT64  uint64_t;
+typedef INT16   int16_t;
+typedef INT32   int32_t;
 typedef BOOLEAN hns3_bool_t;
 #define HNS3_TRUE  ((hns3_bool_t)1)
 #define HNS3_FALSE ((hns3_bool_t)0)
@@ -166,6 +168,39 @@ static inline hns3_bool_t hns3_csq_copy_out(
     return HNS3_TRUE;
 }
 
+static inline hns3_bool_t hns3_csq_is_special_opcode(uint16_t opcode) {
+    /* HNS3 special opcodes (stats bulk reads) pack raw payload across desc[1..N-1]
+     * with no 8-byte header; firmware writes status only in desc[0].ret. */
+    return (opcode == 0x0030u || opcode == 0x0031u ||
+            opcode == 0x0032u || opcode == 0x0034u)
+               ? HNS3_TRUE
+               : HNS3_FALSE;
+}
+
+static inline hns3_bool_t hns3_csq_slot_completed(
+    uint16_t old_ntu,
+    uint16_t count,
+    uint16_t hw_head,
+    uint16_t cur_ntu,
+    uint16_t ring_size
+) {
+    uint32_t dist_head;
+    uint32_t dist_cur;
+
+    if (ring_size == 0u || count == 0u || count > ring_size) {
+        return HNS3_FALSE;
+    }
+    if (hw_head == cur_ntu) {
+        return HNS3_TRUE;
+    }
+    dist_head = ((uint32_t)hw_head + (uint32_t)ring_size - (uint32_t)old_ntu) % (uint32_t)ring_size;
+    dist_cur = ((uint32_t)cur_ntu + (uint32_t)ring_size - (uint32_t)old_ntu) % (uint32_t)ring_size;
+    if (dist_cur == 0u) {
+        dist_cur = ring_size;
+    }
+    return (dist_head >= (uint32_t)count && dist_head <= dist_cur) ? HNS3_TRUE : HNS3_FALSE;
+}
+
 static inline uint16_t hns3_csq_check_retval(
     const hns3_cmd_desc_t *descs,
     uint16_t count,
@@ -173,6 +208,15 @@ static inline uint16_t hns3_csq_check_retval(
     uint16_t *error_index
 ) {
     if (descs == NULL || count == 0u) {
+        return 0u;
+    }
+    if (hns3_csq_is_special_opcode(descs[0].opcode)) {
+        if (descs[0].ret != 0u) {
+            if (error_index != NULL) {
+                *error_index = 0u;
+            }
+            return descs[0].ret;
+        }
         return 0u;
     }
     if (is_chained) {
@@ -1575,6 +1619,502 @@ static inline void hns3_rx_gro_decode(
     out->is_fixid = ((l234_info & HNS3_RXD_GRO_FIXID_BIT) != 0u) ? HNS3_TRUE : HNS3_FALSE;
     out->is_ecn = ((l234_info & HNS3_RXD_GRO_ECN_BIT) != 0u) ? HNS3_TRUE : HNS3_FALSE;
     out->is_gro = (gro_size > 0u && gro_count > 1u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
+/* ---------- Stage 7: INF Tuning, HW MAC Stats & SFP EEPROM/DDM helpers ---------- */
+
+#define HNS3_FLOW_CTRL_DISABLED 0u
+#define HNS3_FLOW_CTRL_TX_ONLY  1u
+#define HNS3_FLOW_CTRL_RX_ONLY  2u
+#define HNS3_FLOW_CTRL_RX_TX    3u
+
+#define HNS3_SPEED_DUPLEX_AUTO       0u
+#define HNS3_SPEED_DUPLEX_10M_HALF   1u
+#define HNS3_SPEED_DUPLEX_10M_FULL   2u
+#define HNS3_SPEED_DUPLEX_100M_HALF  3u
+#define HNS3_SPEED_DUPLEX_100M_FULL  4u
+#define HNS3_SPEED_DUPLEX_1G_FULL    6u
+#define HNS3_SPEED_DUPLEX_10G_FULL   7u
+
+#define HNS3_MEDIA_FIBER  1u
+#define HNS3_MEDIA_COPPER 2u
+
+#define HNS3_ITR_OFF     0u
+#define HNS3_ITR_MINIMAL 1u /* 20 us (50K ints/s) -> v2 reg 0x0A */
+#define HNS3_ITR_LOW     2u /* 50 us (20K ints/s) -> v2 reg 0x19 */
+#define HNS3_ITR_MEDIUM  3u /* 100 us (10K ints/s) -> v2 reg 0x32 */
+#define HNS3_ITR_HIGH    4u /* 124 us (~8K ints/s) -> v2 reg 0x3E */
+#define HNS3_ITR_EXTREME 5u /* 250 us (4K ints/s) -> v2 reg 0x7D */
+
+#define HNS3_MAC_STATS_MAX_V1 87u
+#define HNS3_MAC_STATS_MAX_V2 105u
+#define HNS3_MAC_STATS_LEGACY_V1 83u
+
+#define HNS3_SFP_CMD_DESC_NUM     6u
+#define HNS3_SFP_BD0_DATA_LEN     20u
+#define HNS3_SFP_BDX_DATA_LEN     24u
+#define HNS3_SFP_MAX_CHUNK_LEN    140u
+#define HNS3_SFP_EEPROM_MAX_LEN   640u
+
+static inline hns3_bool_t hns3_mac_addr_is_valid_unicast(const uint8_t mac[6]) {
+    uint8_t all_or;
+
+    if (mac == NULL) {
+        return HNS3_FALSE;
+    }
+    if ((mac[0] & 0x01u) != 0u) {
+        return HNS3_FALSE;
+    }
+    all_or = (uint8_t)(mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]);
+    return (all_or != 0u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
+static inline void hns3_flow_control_decode(
+    uint32_t fc_cfg,
+    hns3_bool_t *out_tx_en,
+    hns3_bool_t *out_rx_en
+) {
+    uint32_t eff = (fc_cfg <= HNS3_FLOW_CTRL_RX_TX) ? fc_cfg : HNS3_FLOW_CTRL_RX_TX;
+    if (out_tx_en != NULL) {
+        *out_tx_en = ((eff & 1u) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    }
+    if (out_rx_en != NULL) {
+        *out_rx_en = ((eff & 2u) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    }
+}
+
+/* IEEE 802.3 Table 28B-2 ANAR pause advertisement bits:
+ * PAUSE_CAP = rx_en, PAUSE_ASYM = rx_en ^ tx_en. */
+static inline uint16_t hns3_phy_anar_pause_bits(
+    hns3_bool_t tx_en,
+    hns3_bool_t rx_en
+) {
+    uint16_t bits = 0u;
+    if (rx_en) {
+        bits |= HNS3_ANAR_PAUSE_CAP;
+    }
+    if ((rx_en ? 1u : 0u) ^ (tx_en ? 1u : 0u)) {
+        bits |= HNS3_ANAR_PAUSE_ASYM;
+    }
+    return bits;
+}
+
+/* Convert *InterruptModeration + ITR level into HNS3 v2 GL register value (2us units). */
+static inline uint32_t hns3_int_gl_reg_val_v2(
+    hns3_bool_t mod_enabled,
+    uint32_t itr_level
+) {
+    if (!mod_enabled) {
+        return 0u;
+    }
+    switch (itr_level) {
+    case HNS3_ITR_OFF:     return 0u;
+    case HNS3_ITR_MINIMAL: return 0x0Au; /* 20 us */
+    case HNS3_ITR_LOW:     return 0x19u; /* 50 us */
+    case HNS3_ITR_MEDIUM:  return 0x32u; /* 100 us */
+    case HNS3_ITR_HIGH:    return 0x3Eu; /* 124 us */
+    case HNS3_ITR_EXTREME: return 0x7Du; /* 250 us */
+    default:               return 0x0Au;
+    }
+}
+
+typedef struct hns3_speed_duplex_plan {
+    hns3_bool_t valid;
+    hns3_bool_t autoneg;
+    hns3_bool_t forced;
+    hns3_bool_t full_duplex;
+    uint32_t speed_mbps;
+    uint8_t fw_speed;
+} hns3_speed_duplex_plan_t;
+
+static inline void hns3_speed_duplex_resolve(
+    uint32_t speed_duplex_cfg,
+    uint8_t media_type,
+    uint16_t speed_ability,
+    uint8_t default_fw_speed,
+    hns3_speed_duplex_plan_t *out
+) {
+    if (out == NULL) {
+        return;
+    }
+    HNS3_MEMZERO(out, sizeof(*out));
+    out->autoneg = HNS3_TRUE;
+    out->forced = HNS3_FALSE;
+    out->full_duplex = HNS3_TRUE;
+    out->fw_speed = default_fw_speed;
+    out->speed_mbps = hns3_fw_speed_to_mbps(default_fw_speed);
+    if (out->speed_mbps == 0u) {
+        out->speed_mbps = 1000u;
+        out->fw_speed = 0u;
+    }
+    out->valid = HNS3_TRUE;
+
+    if (speed_duplex_cfg == HNS3_SPEED_DUPLEX_AUTO) {
+        return;
+    }
+
+    if (media_type == HNS3_MEDIA_FIBER) {
+        if (speed_duplex_cfg == HNS3_SPEED_DUPLEX_1G_FULL &&
+            (speed_ability & HNS3_MAC_SPEED_1G_BIT) != 0u) {
+            out->autoneg = HNS3_FALSE;
+            out->forced = HNS3_TRUE;
+            out->full_duplex = HNS3_TRUE;
+            out->speed_mbps = 1000u;
+            out->fw_speed = 0u; /* HCLGE_FW_MAC_SPEED_1G */
+            return;
+        }
+        if (speed_duplex_cfg == HNS3_SPEED_DUPLEX_10G_FULL &&
+            (speed_ability & HNS3_MAC_SPEED_10G_BIT) != 0u) {
+            out->autoneg = HNS3_FALSE;
+            out->forced = HNS3_TRUE;
+            out->full_duplex = HNS3_TRUE;
+            out->speed_mbps = 10000u;
+            out->fw_speed = 1u; /* HCLGE_FW_MAC_SPEED_10G */
+            return;
+        }
+        out->valid = HNS3_FALSE;
+        return;
+    }
+
+    if (media_type == HNS3_MEDIA_COPPER) {
+        switch (speed_duplex_cfg) {
+        case HNS3_SPEED_DUPLEX_10M_HALF:
+            if ((speed_ability & HNS3_MAC_SPEED_10M_BIT) != 0u) {
+                out->autoneg = HNS3_FALSE;
+                out->forced = HNS3_TRUE;
+                out->full_duplex = HNS3_FALSE;
+                out->speed_mbps = 10u;
+                out->fw_speed = 6u;
+                return;
+            }
+            break;
+        case HNS3_SPEED_DUPLEX_10M_FULL:
+            if ((speed_ability & HNS3_MAC_SPEED_10M_BIT) != 0u) {
+                out->autoneg = HNS3_FALSE;
+                out->forced = HNS3_TRUE;
+                out->full_duplex = HNS3_TRUE;
+                out->speed_mbps = 10u;
+                out->fw_speed = 6u;
+                return;
+            }
+            break;
+        case HNS3_SPEED_DUPLEX_100M_HALF:
+            if ((speed_ability & HNS3_MAC_SPEED_100M_BIT) != 0u) {
+                out->autoneg = HNS3_FALSE;
+                out->forced = HNS3_TRUE;
+                out->full_duplex = HNS3_FALSE;
+                out->speed_mbps = 100u;
+                out->fw_speed = 7u;
+                return;
+            }
+            break;
+        case HNS3_SPEED_DUPLEX_100M_FULL:
+            if ((speed_ability & HNS3_MAC_SPEED_100M_BIT) != 0u) {
+                out->autoneg = HNS3_FALSE;
+                out->forced = HNS3_TRUE;
+                out->full_duplex = HNS3_TRUE;
+                out->speed_mbps = 100u;
+                out->fw_speed = 7u;
+                return;
+            }
+            break;
+        case HNS3_SPEED_DUPLEX_1G_FULL:
+            if ((speed_ability & HNS3_MAC_SPEED_1G_BIT) != 0u) {
+                /* 1000BASE-T requires autoneg for Master/Slave training; restrict advert to 1G Full. */
+                out->autoneg = HNS3_TRUE;
+                out->forced = HNS3_TRUE;
+                out->full_duplex = HNS3_TRUE;
+                out->speed_mbps = 1000u;
+                out->fw_speed = 0u;
+                return;
+            }
+            break;
+        default:
+            break;
+        }
+        out->valid = HNS3_FALSE;
+        return;
+    }
+
+    out->valid = HNS3_FALSE;
+}
+
+typedef struct hns3_phy_reg_plan {
+    uint16_t bmcr;
+    uint16_t anar;
+    uint16_t gbcr;
+    hns3_bool_t write_anar;
+    hns3_bool_t write_gbcr;
+} hns3_phy_reg_plan_t;
+
+static inline void hns3_phy_build_speed_regs(
+    uint16_t cur_bmcr,
+    uint16_t cur_anar,
+    uint16_t cur_gbcr,
+    uint32_t speed_duplex_cfg,
+    uint16_t speed_ability,
+    hns3_bool_t tx_pause_en,
+    hns3_bool_t rx_pause_en,
+    hns3_phy_reg_plan_t *out
+) {
+    hns3_speed_duplex_plan_t plan;
+    uint16_t anar_mask = (uint16_t)(HNS3_ANAR_10HALF | HNS3_ANAR_10FULL |
+                                    HNS3_ANAR_100HALF | HNS3_ANAR_100FULL |
+                                    HNS3_ANAR_PAUSE_CAP | HNS3_ANAR_PAUSE_ASYM);
+    uint16_t gbcr_mask = (uint16_t)(HNS3_GBCR_1000HALF | HNS3_GBCR_1000FULL);
+    uint16_t pause_bits = hns3_phy_anar_pause_bits(tx_pause_en, rx_pause_en);
+    uint16_t bmcr;
+
+    if (out == NULL) {
+        return;
+    }
+    HNS3_MEMZERO(out, sizeof(*out));
+
+    hns3_speed_duplex_resolve(speed_duplex_cfg, HNS3_MEDIA_COPPER, speed_ability, 0u, &plan);
+    bmcr = (uint16_t)(cur_bmcr & (0xFFFFu ^ (HNS3_BMCR_LOOPBACK | HNS3_BMCR_PDOWN | HNS3_BMCR_RESET)));
+
+    if (!plan.valid || !plan.forced) {
+        /* Full Auto-Negotiation */
+        uint16_t new_anar = (uint16_t)((cur_anar & (uint16_t)~anar_mask) | pause_bits);
+        uint16_t new_gbcr = (uint16_t)(cur_gbcr & (uint16_t)~gbcr_mask);
+        if ((speed_ability & HNS3_MAC_SPEED_10M_BIT) != 0u) {
+            new_anar |= (uint16_t)(HNS3_ANAR_10HALF | HNS3_ANAR_10FULL);
+        }
+        if ((speed_ability & HNS3_MAC_SPEED_100M_BIT) != 0u) {
+            new_anar |= (uint16_t)(HNS3_ANAR_100HALF | HNS3_ANAR_100FULL);
+        }
+        if ((speed_ability & HNS3_MAC_SPEED_1G_BIT) != 0u) {
+            new_gbcr |= HNS3_GBCR_1000FULL;
+        }
+        out->anar = new_anar;
+        out->gbcr = new_gbcr;
+        out->write_anar = (new_anar != cur_anar) ? HNS3_TRUE : HNS3_FALSE;
+        out->write_gbcr = (new_gbcr != cur_gbcr) ? HNS3_TRUE : HNS3_FALSE;
+        bmcr |= HNS3_BMCR_ANENABLE;
+        if (out->write_anar || out->write_gbcr || (cur_bmcr & HNS3_BMCR_ANENABLE) == 0u) {
+            bmcr |= HNS3_BMCR_ANRESTART;
+        }
+        out->bmcr = bmcr;
+        return;
+    }
+
+    if (plan.autoneg && plan.speed_mbps == 1000u) {
+        /* Restricted Auto-Negotiation: 1000BASE-T Full only */
+        uint16_t new_anar = (uint16_t)((cur_anar & (uint16_t)~anar_mask) | pause_bits);
+        uint16_t new_gbcr = (uint16_t)((cur_gbcr & (uint16_t)~gbcr_mask) | HNS3_GBCR_1000FULL);
+        out->anar = new_anar;
+        out->gbcr = new_gbcr;
+        out->write_anar = (new_anar != cur_anar) ? HNS3_TRUE : HNS3_FALSE;
+        out->write_gbcr = (new_gbcr != cur_gbcr) ? HNS3_TRUE : HNS3_FALSE;
+        bmcr |= HNS3_BMCR_ANENABLE;
+        if (out->write_anar || out->write_gbcr || (cur_bmcr & HNS3_BMCR_ANENABLE) == 0u) {
+            bmcr |= HNS3_BMCR_ANRESTART;
+        }
+        out->bmcr = bmcr;
+        return;
+    }
+
+    /* Forced 10M / 100M Half/Full */
+    bmcr &= (uint16_t)(0xFFFFu ^ (HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART |
+                                  HNS3_BMCR_SPEED1000 | HNS3_BMCR_SPEED100 | HNS3_BMCR_FULLDPLX));
+    if (plan.speed_mbps == 100u) {
+        bmcr |= HNS3_BMCR_SPEED100;
+    }
+    if (plan.full_duplex) {
+        bmcr |= HNS3_BMCR_FULLDPLX;
+    }
+    out->bmcr = bmcr;
+    out->anar = cur_anar;
+    out->gbcr = cur_gbcr;
+}
+
+/* Unpack special-opcode 0x0034 / 0x0032 response descriptors into cumulative 64-bit
+ * MAC stats counters. Returns number of counters accumulated. */
+static inline uint16_t hns3_mac_stats_unpack_accumulate(
+    const hns3_cmd_desc_t *descs,
+    uint16_t desc_count,
+    uint64_t *accum,
+    uint16_t max_regs
+) {
+    uint16_t idx = 0u;
+    uint16_t d;
+
+    if (descs == NULL || accum == NULL || desc_count == 0u || max_regs == 0u) {
+        return 0u;
+    }
+
+    /* desc[0] holds 3 LE u64s in data[0..5]. */
+    for (uint16_t k = 0u; k < 3u && idx < max_regs; k++, idx++) {
+        uint64_t val = (uint64_t)descs[0].data[k * 2u] |
+                       ((uint64_t)descs[0].data[k * 2u + 1u] << 32);
+        accum[idx] += val;
+    }
+
+    /* desc[1..desc_count-1] have no 8-byte header: 32 bytes = 4 LE u64s each. */
+    for (d = 1u; d < desc_count && idx < max_regs; d++) {
+        uint64_t raw[4];
+        HNS3_MEMCPY(raw, &descs[d], sizeof(raw));
+        for (uint16_t k = 0u; k < 4u && idx < max_regs; k++, idx++) {
+            accum[idx] += raw[k];
+        }
+    }
+
+    return idx;
+}
+
+static inline uint16_t hns3_sfp_eeprom_expected_len(uint8_t id_byte) {
+    if (id_byte == 0x03u) {
+        return 512u; /* SFF-8472 SFP/SFP+/SFP28: A0h (256B) + A2h (256B) */
+    }
+    if (id_byte == 0x0Cu || id_byte == 0x0Du || id_byte == 0x11u) {
+        return 640u; /* SFF-8436/8636 QSFP/QSFP28 */
+    }
+    return 256u;
+}
+
+static inline uint16_t hns3_sfp_eeprom_unpack_chunk(
+    const hns3_cmd_desc_t descs[HNS3_SFP_CMD_DESC_NUM],
+    uint8_t *dst,
+    uint16_t dst_cap,
+    uint16_t chunk_len
+) {
+    uint16_t copied = 0u;
+    uint16_t to_copy;
+
+    if (descs == NULL || dst == NULL || dst_cap == 0u || chunk_len == 0u) {
+        return 0u;
+    }
+    if (chunk_len > HNS3_SFP_MAX_CHUNK_LEN) {
+        chunk_len = HNS3_SFP_MAX_CHUNK_LEN;
+    }
+    if (chunk_len > dst_cap) {
+        chunk_len = dst_cap;
+    }
+
+    /* desc[0].data: +0..1 offset, +2..3 read_len, +4..23 payload (20 bytes) */
+    to_copy = (chunk_len < HNS3_SFP_BD0_DATA_LEN) ? chunk_len : HNS3_SFP_BD0_DATA_LEN;
+    HNS3_MEMCPY(dst, ((const uint8_t *)descs[0].data) + 4u, to_copy);
+    copied = (uint16_t)(copied + to_copy);
+
+    for (uint16_t d = 1u; d < HNS3_SFP_CMD_DESC_NUM && copied < chunk_len; d++) {
+        uint16_t rem = (uint16_t)(chunk_len - copied);
+        to_copy = (rem < HNS3_SFP_BDX_DATA_LEN) ? rem : HNS3_SFP_BDX_DATA_LEN;
+        HNS3_MEMCPY(dst + copied, (const uint8_t *)descs[d].data, to_copy);
+        copied = (uint16_t)(copied + to_copy);
+    }
+
+    return copied;
+}
+
+typedef struct hns3_sfp_parsed {
+    uint8_t identifier;
+    uint8_t connector;
+    uint32_t nominal_bitrate_mbps;
+    uint16_t wavelength_nm;
+    uint8_t vendor_oui[3];
+    char vendor_name[17];
+    char part_number[17];
+    char vendor_rev[5];
+    char serial_number[17];
+    char date_code[9];
+    uint8_t diag_mon_type;
+    uint8_t sff8472_rev;
+    hns3_bool_t ddm_valid;
+    hns3_bool_t ddm_ext_cal;
+    int32_t temp_millic;      /* signed milli-Celsius */
+    uint32_t vcc_uv;          /* micro-Volts */
+    uint32_t tx_bias_ua;      /* micro-Amperes */
+    uint32_t tx_power_01uw;   /* 0.1 micro-Watt units */
+    uint32_t rx_power_01uw;   /* 0.1 micro-Watt units */
+    uint8_t status_ctrl;      /* A2h+110 (bit2=TX_FAULT, bit1=RX_LOS) */
+    uint16_t alarm_flags;     /* A2h+112..113 */
+    uint16_t warning_flags;   /* A2h+116..117 */
+} hns3_sfp_parsed_t;
+
+static inline void hns3_copy_trimmed_ascii(
+    char *dst,
+    const uint8_t *src,
+    uint16_t len
+) {
+    uint16_t end = len;
+    while (end > 0u && (src[end - 1u] == ' ' || src[end - 1u] == '\0')) {
+        end--;
+    }
+    for (uint16_t i = 0u; i < end; i++) {
+        uint8_t c = src[i];
+        dst[i] = (c >= 0x20u && c <= 0x7Eu) ? (char)c : '?';
+    }
+    dst[end] = '\0';
+}
+
+static inline uint16_t hns3_read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline hns3_bool_t hns3_sfp_parse_sff8472(
+    const uint8_t *eeprom,
+    uint16_t len,
+    hns3_sfp_parsed_t *out
+) {
+    if (eeprom == NULL || out == NULL || len < 96u) {
+        return HNS3_FALSE;
+    }
+
+    HNS3_MEMZERO(out, sizeof(*out));
+    out->identifier = eeprom[0];
+    out->connector = eeprom[2];
+    if (eeprom[12] == 0xFFu && eeprom[66] != 0u) {
+        out->nominal_bitrate_mbps = (uint32_t)eeprom[66] * 250u;
+    } else {
+        out->nominal_bitrate_mbps = (uint32_t)eeprom[12] * 100u;
+    }
+    /* SFF-8472: bytes 60..61 hold optical wavelength only for optical modules;
+     * for passive/active copper DACs (byte 8 bits[3:2] or connector 0x21) they
+     * hold cable compliance bits instead. */
+    if ((eeprom[8] & 0x0Cu) != 0u || eeprom[2] == 0x21u) {
+        out->wavelength_nm = 0u;
+    } else {
+        out->wavelength_nm = hns3_read_be16(&eeprom[60]);
+    }
+    out->vendor_oui[0] = eeprom[37];
+    out->vendor_oui[1] = eeprom[38];
+    out->vendor_oui[2] = eeprom[39];
+    hns3_copy_trimmed_ascii(out->vendor_name, &eeprom[20], 16u);
+    hns3_copy_trimmed_ascii(out->part_number, &eeprom[40], 16u);
+    hns3_copy_trimmed_ascii(out->vendor_rev, &eeprom[56], 4u);
+    hns3_copy_trimmed_ascii(out->serial_number, &eeprom[68], 16u);
+    hns3_copy_trimmed_ascii(out->date_code, &eeprom[84], 8u);
+    out->diag_mon_type = eeprom[92];
+    out->sff8472_rev = eeprom[94];
+
+    /* A2h DDM page (offsets 256..511): valid when bit 6 (DDM impl) is set,
+     * bit 5 (internally calibrated) is set, bit 2 (address-change required)
+     * is clear, and buffer covers A2h+118. Externally calibrated-only modules
+     * store raw ADC counts requiring A2h+56..91 polynomials. */
+    out->ddm_ext_cal = ((out->diag_mon_type & 0x10u) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    if (out->identifier == 0x03u &&
+        len >= 374u &&
+        (out->diag_mon_type & 0x40u) != 0u &&
+        (out->diag_mon_type & 0x20u) != 0u &&
+        (out->diag_mon_type & 0x04u) == 0u) {
+        int16_t raw_temp = (int16_t)hns3_read_be16(&eeprom[256u + 96u]);
+        uint16_t raw_vcc = hns3_read_be16(&eeprom[256u + 98u]);
+        uint16_t raw_bias = hns3_read_be16(&eeprom[256u + 100u]);
+        uint16_t raw_txp = hns3_read_be16(&eeprom[256u + 102u]);
+        uint16_t raw_rxp = hns3_read_be16(&eeprom[256u + 104u]);
+
+        out->ddm_valid = HNS3_TRUE;
+        out->temp_millic = ((int32_t)raw_temp * 1000) / 256;
+        out->vcc_uv = (uint32_t)raw_vcc * 100u;
+        out->tx_bias_ua = (uint32_t)raw_bias * 2u;
+        out->tx_power_01uw = (uint32_t)raw_txp;
+        out->rx_power_01uw = (uint32_t)raw_rxp;
+        out->status_ctrl = eeprom[256u + 110u];
+        out->alarm_flags = hns3_read_be16(&eeprom[256u + 112u]);
+        out->warning_flags = hns3_read_be16(&eeprom[256u + 116u]);
+    }
+
+    return HNS3_TRUE;
 }
 
 #endif /* HNS3_PROTO_H */

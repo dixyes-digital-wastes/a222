@@ -1424,6 +1424,227 @@ static void test_rx_gro_decode(void) {
     ASSERT_TRUE(g.is_ecn);
 }
 
+static void test_special_opcode_and_mac_stats_unpack(void) {
+    hns3_cmd_desc_t descs[22];
+    uint64_t accum[HNS3_MAC_STATS_MAX_V1];
+    uint16_t err_idx = 0xFFFFu;
+
+    memset(descs, 0, sizeof(descs));
+    memset(accum, 0, sizeof(accum));
+
+    descs[0].opcode = 0x0034u;
+    descs[0].flags = 0x0019u;
+    descs[0].ret = 0u;
+    /* desc[0] holds 3 u64s in data[0..5] */
+    descs[0].data[0] = 10u; /* idx 0: mac_tx_mac_pause_num */
+    descs[0].data[1] = 0u;
+    descs[0].data[2] = 20u; /* idx 1: mac_rx_mac_pause_num */
+    descs[0].data[3] = 0u;
+    descs[0].data[4] = 0u;  /* idx 2: rsv0 */
+    descs[0].data[5] = 0u;
+
+    /* Put non-zero data in desc[1].ret position (bytes 4..5 of raw payload) to verify
+     * special-opcode check does NOT false-fail on stat payload bytes! */
+    uint64_t d1[4] = { 0x0000123400000005ULL, 6ULL, 7ULL, 8ULL };
+    memcpy(&descs[1], d1, sizeof(d1));
+
+    /* Last descriptor (desc[21]) holds indices 83..86 */
+    uint64_t d21[4] = { 830ULL, 840ULL, 850ULL, 860ULL };
+    memcpy(&descs[21], d21, sizeof(d21));
+
+    ASSERT_TRUE(hns3_csq_is_special_opcode(0x0034u));
+    ASSERT_TRUE(hns3_csq_is_special_opcode(0x0032u));
+    ASSERT_TRUE(!hns3_csq_is_special_opcode(0x7100u));
+    ASSERT_EQ(hns3_csq_check_retval(descs, 22u, HNS3_FALSE, &err_idx), 0u);
+
+    /* Non-zero desc[0].ret must still be reported as an error */
+    descs[0].ret = 2u;
+    ASSERT_EQ(hns3_csq_check_retval(descs, 22u, HNS3_FALSE, &err_idx), 2u);
+    ASSERT_EQ(err_idx, 0u);
+    descs[0].ret = 0u;
+
+    /* Accumulate twice to verify clear-on-read cumulative semantics */
+    ASSERT_EQ(hns3_mac_stats_unpack_accumulate(descs, 22u, accum, HNS3_MAC_STATS_MAX_V1), 87u);
+    ASSERT_EQ(hns3_mac_stats_unpack_accumulate(descs, 22u, accum, HNS3_MAC_STATS_MAX_V1), 87u);
+    ASSERT_EQ(accum[0], 20ULL);
+    ASSERT_EQ(accum[1], 40ULL);
+    ASSERT_EQ(accum[3], 2ULL * 0x0000123400000005ULL);
+    ASSERT_EQ(accum[4], 12ULL);
+    ASSERT_EQ(accum[83], 1660ULL);
+    ASSERT_EQ(accum[86], 1720ULL);
+}
+
+static void test_inf_tuning_helpers(void) {
+    /* MAC address unicast validation */
+    const uint8_t valid_mac[6] = { 0x02u, 0x11u, 0x22u, 0x33u, 0x44u, 0x55u };
+    const uint8_t zero_mac[6]  = { 0u, 0u, 0u, 0u, 0u, 0u };
+    const uint8_t mc_mac[6]    = { 0x01u, 0x00u, 0x5Eu, 0x00u, 0x00u, 0x01u };
+    const uint8_t bc_mac[6]    = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+    ASSERT_TRUE(hns3_mac_addr_is_valid_unicast(valid_mac));
+    ASSERT_TRUE(!hns3_mac_addr_is_valid_unicast(zero_mac));
+    ASSERT_TRUE(!hns3_mac_addr_is_valid_unicast(mc_mac));
+    ASSERT_TRUE(!hns3_mac_addr_is_valid_unicast(bc_mac));
+
+    /* Flow control decode + IEEE 802.3 ANAR pause mapping */
+    hns3_bool_t tx_en = HNS3_FALSE, rx_en = HNS3_FALSE;
+    hns3_flow_control_decode(HNS3_FLOW_CTRL_DISABLED, &tx_en, &rx_en);
+    ASSERT_TRUE(!tx_en && !rx_en);
+    ASSERT_EQ(hns3_phy_anar_pause_bits(tx_en, rx_en), 0x0000u);
+
+    hns3_flow_control_decode(HNS3_FLOW_CTRL_TX_ONLY, &tx_en, &rx_en);
+    ASSERT_TRUE(tx_en && !rx_en);
+    ASSERT_EQ(hns3_phy_anar_pause_bits(tx_en, rx_en), HNS3_ANAR_PAUSE_ASYM);
+
+    hns3_flow_control_decode(HNS3_FLOW_CTRL_RX_ONLY, &tx_en, &rx_en);
+    ASSERT_TRUE(!tx_en && rx_en);
+    ASSERT_EQ(hns3_phy_anar_pause_bits(tx_en, rx_en), HNS3_ANAR_PAUSE_CAP | HNS3_ANAR_PAUSE_ASYM);
+
+    hns3_flow_control_decode(HNS3_FLOW_CTRL_RX_TX, &tx_en, &rx_en);
+    ASSERT_TRUE(tx_en && rx_en);
+    ASSERT_EQ(hns3_phy_anar_pause_bits(tx_en, rx_en), HNS3_ANAR_PAUSE_CAP);
+
+    /* Interrupt moderation v2 GL register mapping (2us units) */
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_FALSE, HNS3_ITR_HIGH), 0u);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_OFF), 0u);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_MINIMAL), 0x0Au);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_LOW), 0x19u);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_MEDIUM), 0x32u);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_HIGH), 0x3Eu);
+    ASSERT_EQ(hns3_int_gl_reg_val_v2(HNS3_TRUE, HNS3_ITR_EXTREME), 0x7Du);
+
+    /* *SpeedDuplex resolution on Fiber (0x0003 = 1G|10G) */
+    hns3_speed_duplex_plan_t sp;
+    hns3_speed_duplex_resolve(HNS3_SPEED_DUPLEX_1G_FULL, HNS3_MEDIA_FIBER, 0x0003u, 1u, &sp);
+    ASSERT_TRUE(sp.valid && sp.forced && !sp.autoneg && sp.full_duplex);
+    ASSERT_EQ(sp.speed_mbps, 1000u);
+    ASSERT_EQ(sp.fw_speed, 0u);
+
+    hns3_speed_duplex_resolve(HNS3_SPEED_DUPLEX_100M_FULL, HNS3_MEDIA_FIBER, 0x0003u, 1u, &sp);
+    ASSERT_TRUE(!sp.valid);
+    ASSERT_EQ(sp.speed_mbps, 10000u);
+
+    /* *SpeedDuplex on Copper (0x00C1 = 10M|100M|1G) */
+    hns3_phy_reg_plan_t phy;
+    /* 1G Full -> restricted autoneg (ANAR clears 10/100, GBCR sets 1000FULL) */
+    hns3_phy_build_speed_regs(0x1140u, 0x0DE1u, 0x0300u,
+                              HNS3_SPEED_DUPLEX_1G_FULL, 0x00C1u,
+                              HNS3_TRUE, HNS3_FALSE, &phy);
+    ASSERT_EQ(phy.anar, 0x0801u);
+    ASSERT_EQ(phy.gbcr, 0x0200u);
+    ASSERT_TRUE(phy.write_anar && phy.write_gbcr);
+    ASSERT_TRUE((phy.bmcr & (HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART)) ==
+                (HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART));
+
+    /* Forced 100M Half -> AN disabled, SPEED100 set, FULLDPLX clear */
+    hns3_phy_build_speed_regs(0x1140u, 0x0DE1u, 0x0200u,
+                              HNS3_SPEED_DUPLEX_100M_HALF, 0x00C1u,
+                              HNS3_TRUE, HNS3_TRUE, &phy);
+    ASSERT_EQ(phy.bmcr, HNS3_BMCR_SPEED100);
+    ASSERT_TRUE(!phy.write_anar && !phy.write_gbcr);
+
+    /* Unsupported 10G on 1G copper -> falls back to full Auto */
+    hns3_phy_build_speed_regs(0x2100u, 0x0001u, 0x0000u,
+                              HNS3_SPEED_DUPLEX_10G_FULL, 0x00C1u,
+                              HNS3_TRUE, HNS3_TRUE, &phy);
+    ASSERT_EQ(phy.anar, 0x05E1u);
+    ASSERT_EQ(phy.gbcr, 0x0200u);
+    ASSERT_TRUE((phy.bmcr & (HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART)) ==
+                (HNS3_BMCR_ANENABLE | HNS3_BMCR_ANRESTART));
+}
+
+static void test_sfp_eeprom_unpack_and_sff8472_parse(void) {
+    hns3_cmd_desc_t descs[HNS3_SFP_CMD_DESC_NUM];
+    uint8_t chunk[HNS3_SFP_MAX_CHUNK_LEN];
+    uint8_t eeprom[512];
+    hns3_sfp_parsed_t info;
+
+    ASSERT_EQ(hns3_sfp_eeprom_expected_len(0x03u), 512u);
+    ASSERT_EQ(hns3_sfp_eeprom_expected_len(0x11u), 640u);
+    ASSERT_EQ(hns3_sfp_eeprom_expected_len(0x00u), 256u);
+
+    /* Verify 6-descriptor 140-byte chunk unpack */
+    memset(descs, 0, sizeof(descs));
+    for (uint16_t i = 0u; i < HNS3_SFP_BD0_DATA_LEN; i++) {
+        ((uint8_t *)descs[0].data)[4u + i] = (uint8_t)(i + 1u);
+    }
+    for (uint16_t d = 1u; d < HNS3_SFP_CMD_DESC_NUM; d++) {
+        for (uint16_t j = 0u; j < HNS3_SFP_BDX_DATA_LEN; j++) {
+            ((uint8_t *)descs[d].data)[j] = (uint8_t)(20u + (d - 1u) * 24u + j + 1u);
+        }
+    }
+    memset(chunk, 0, sizeof(chunk));
+    ASSERT_EQ(hns3_sfp_eeprom_unpack_chunk(descs, chunk, sizeof(chunk), 140u), 140u);
+    for (uint16_t i = 0u; i < 140u; i++) {
+        ASSERT_EQ(chunk[i], (uint8_t)(i + 1u));
+    }
+
+    /* Build synthetic SFF-8472 25G SFP28 AOC EEPROM with negative temp (-10.5C) */
+    memset(eeprom, ' ', sizeof(eeprom));
+    eeprom[0] = 0x03u;  /* SFP/SFP+/SFP28 */
+    eeprom[2] = 0x07u;  /* LC */
+    eeprom[8] = 0x00u;  /* Optical (not copper cable) */
+    eeprom[12] = 0xFFu; /* >25.4G -> use byte 66 * 250 Mbps */
+    eeprom[66] = 103u;  /* 25750 Mbps */
+    memcpy(&eeprom[20], "ACME-OPTICS     ", 16u);
+    eeprom[37] = 0x00u; eeprom[38] = 0x1Bu; eeprom[39] = 0x21u;
+    memcpy(&eeprom[40], "SFP28-AOC-3M    ", 16u);
+    memcpy(&eeprom[56], "A1  ", 4u);
+    eeprom[60] = 0x03u; eeprom[61] = 0x52u; /* 850 nm */
+    memcpy(&eeprom[68], "SN12345678      ", 16u);
+    memcpy(&eeprom[84], "260115  ", 8u);
+    eeprom[92] = 0x60u; /* DDM implemented + internally calibrated */
+    eeprom[94] = 0x05u; /* SFF-8472 rev 11.0 */
+
+    /* A2h+96: -10.5 C = -2688 (0xF580); Vcc = 3.3000V (33000 = 0x80E8);
+     * Bias = 6.000 mA (3000 = 0x0BB8); TX = 500.0 uW (5000 = 0x1388);
+     * RX = 400.0 uW (4000 = 0x0FA0) */
+    eeprom[256u + 96u] = 0xF5u; eeprom[256u + 97u] = 0x80u;
+    eeprom[256u + 98u] = 0x80u; eeprom[256u + 99u] = 0xE8u;
+    eeprom[256u + 100u] = 0x0Bu; eeprom[256u + 101u] = 0xB8u;
+    eeprom[256u + 102u] = 0x13u; eeprom[256u + 103u] = 0x88u;
+    eeprom[256u + 104u] = 0x0Fu; eeprom[256u + 105u] = 0xA0u;
+    eeprom[256u + 110u] = 0x02u; /* RX_LOS */
+    eeprom[256u + 112u] = 0x00u; eeprom[256u + 113u] = 0x01u;
+    eeprom[256u + 116u] = 0x00u; eeprom[256u + 117u] = 0x02u;
+
+    ASSERT_TRUE(hns3_sfp_parse_sff8472(eeprom, sizeof(eeprom), &info));
+    ASSERT_EQ(info.identifier, 0x03u);
+    ASSERT_EQ(info.connector, 0x07u);
+    ASSERT_EQ(info.nominal_bitrate_mbps, 25750u);
+    ASSERT_EQ(info.wavelength_nm, 850u);
+    ASSERT_EQ(strcmp(info.vendor_name, "ACME-OPTICS"), 0);
+    ASSERT_EQ(strcmp(info.part_number, "SFP28-AOC-3M"), 0);
+    ASSERT_EQ(strcmp(info.vendor_rev, "A1"), 0);
+    ASSERT_EQ(strcmp(info.serial_number, "SN12345678"), 0);
+    ASSERT_EQ(strcmp(info.date_code, "260115"), 0);
+    ASSERT_TRUE(info.ddm_valid && !info.ddm_ext_cal);
+    ASSERT_EQ((uint32_t)info.temp_millic, (uint32_t)(-10500));
+    ASSERT_EQ(info.vcc_uv, 3300000u);
+    ASSERT_EQ(info.tx_bias_ua, 6000u);
+    ASSERT_EQ(info.tx_power_01uw, 5000u);
+    ASSERT_EQ(info.rx_power_01uw, 4000u);
+    ASSERT_EQ(info.status_ctrl, 0x02u);
+    ASSERT_EQ(info.alarm_flags, 0x0001u);
+    ASSERT_EQ(info.warning_flags, 0x0002u);
+
+    /* Address-change-required bit (0x04) must disable A2h DDM decoding */
+    eeprom[92] = 0x64u;
+    ASSERT_TRUE(hns3_sfp_parse_sff8472(eeprom, sizeof(eeprom), &info));
+    ASSERT_TRUE(!info.ddm_valid);
+
+    /* Externally calibrated only (0x50: DDM+ExtCal, no IntCal) must not apply internal scale */
+    eeprom[92] = 0x50u;
+    ASSERT_TRUE(hns3_sfp_parse_sff8472(eeprom, sizeof(eeprom), &info));
+    ASSERT_TRUE(!info.ddm_valid && info.ddm_ext_cal);
+
+    /* Modular CSQ slot completion check across wrap-around with concurrent submitter */
+    ASSERT_TRUE(!hns3_csq_slot_completed(1020u, 6u, 1020u, 2u, 1024u));
+    ASSERT_TRUE(!hns3_csq_slot_completed(1020u, 6u, 1u, 5u, 1024u));
+    ASSERT_TRUE(hns3_csq_slot_completed(1020u, 6u, 2u, 2u, 1024u));
+    ASSERT_TRUE(hns3_csq_slot_completed(1020u, 6u, 2u, 5u, 1024u));
+    ASSERT_TRUE(hns3_csq_slot_completed(1020u, 6u, 5u, 5u, 1024u));
+}
+
 int main(void) {
     RUN_TEST(test_struct_layout);
     RUN_TEST(test_csq_next_index);
@@ -1458,6 +1679,9 @@ int main(void) {
     RUN_TEST(test_misc_reset_classify);
     RUN_TEST(test_vlan_8021q_helpers);
     RUN_TEST(test_rx_gro_decode);
+    RUN_TEST(test_special_opcode_and_mac_stats_unpack);
+    RUN_TEST(test_inf_tuning_helpers);
+    RUN_TEST(test_sfp_eeprom_unpack_and_sff8472_parse);
 
     TEST_SUMMARY();
     return tf_tests_failed == 0 ? 0 : 1;
