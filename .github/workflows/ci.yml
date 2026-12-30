@@ -1,0 +1,107 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - latest
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+
+jobs:
+  unit-tests-windows:
+    name: Unit Tests (Windows nmake+cl)
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build and run tests (nmake + cl)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSINSTALLDIR=%%i"
+          call "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          cd tests
+          nmake /nologo /f Makefile.nmake clean test
+
+  unit-tests-linux:
+    name: Unit Tests (Linux x86_64 + ARM64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ARM64 cross-toolchain and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu qemu-user
+
+      - name: Build and run tests
+        run: make -C tests clean test test-arm64
+
+  build-driver:
+    name: Build Driver (ARM64 ${{ matrix.configuration }})
+    needs: [unit-tests-windows]
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: [Release, Debug]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache WDK NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: packages
+          key: wdk-nuget-${{ hashFiles('packages.config') }}
+
+      - name: Restore WDK NuGet packages
+        run: nuget restore packages.config -PackagesDirectory packages
+
+      - name: Build unsigned ARM64 driver
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VSINSTALLDIR=%%i"
+          call "%VSINSTALLDIR%\Common7\Tools\VsDevCmd.bat" -no_logo -arch=amd64
+          msbuild.exe a222.vcxproj /t:Rebuild /p:Configuration=${{ matrix.configuration }} /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false /m /nologo /v:minimal
+
+      - name: Verify unsigned output and stage artifact
+        shell: pwsh
+        run: |
+          $cfg = "${{ matrix.configuration }}"
+          $outDir = "ARM64\$cfg\a222"
+          $sys = Join-Path $outDir "a222.sys"
+          $inf = Join-Path $outDir "a222.inf"
+          $pdb = "ARM64\$cfg\a222.pdb"
+
+          if (-not (Test-Path $sys)) { throw "Missing $sys" }
+          if (-not (Test-Path $inf)) { throw "Missing $inf" }
+
+          $sig = Get-AuthenticodeSignature $sys
+          Write-Host "a222.sys signature status: $($sig.Status)"
+          if ($sig.Status -ne "NotSigned") {
+            throw "Expected unsigned a222.sys, got $($sig.Status)"
+          }
+
+          $stage = "artifact-out"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $sys, $inf, "LICENSE" $stage
+          if (Test-Path $pdb) { Copy-Item $pdb $stage }
+          Get-ChildItem $stage
+
+      - name: Upload unsigned driver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a222-ARM64-${{ matrix.configuration }}-unsigned
+          path: artifact-out
+          if-no-files-found: error

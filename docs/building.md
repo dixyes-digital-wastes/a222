@@ -7,8 +7,8 @@
 ## 1. 构建环境
 
 - **Windows 宿主机**：
-  - Visual Studio 2022（勾选 *Desktop development with C++* 和 **MSVC ARM64 build tools**）
-  - Windows SDK & WDK `10.0.26100.0`（带 Spectre-mitigated ARM64 库）
+  - Visual Studio 2022（勾选 *Desktop development with C++* 和 **MSVC ARM64 build tools** + ARM64 Spectre-mitigated libs）
+  - WDK `10.0.26100`：装独立 WDK 安装包，或者直接用 NuGet 拉（见下文 `packages.config`）
 - **Linux / WSL（可选，跑纯 C 单测）**：
   - `gcc`、`make`
   - 跑 ARM64 交叉单测再加 `aarch64-linux-gnu-gcc` 和 `qemu-aarch64`
@@ -17,14 +17,25 @@
 
 ## 2. 编译驱动
 
-打开 Visual Studio 的 Developer Command Prompt / PowerShell（或先 `call VsDevCmd.bat`）：
+打开 Visual Studio 的 Developer Command Prompt / PowerShell（或先 `call VsDevCmd.bat`）。
+
+如果本机没装独立 WDK，先用 NuGet 拉一份（`Directory.Build.props` 会自动接管）：
+
+```cmd
+nuget restore packages.config -PackagesDirectory packages
+```
+
+编译：
 
 ```powershell
 # ARM64 Release（日常使用）
-msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
+msbuild a222.vcxproj /p:Configuration=Release /p:Platform=ARM64
 
 # ARM64 Debug（带 DbgPrintEx 日志输出）
-msbuild a222.sln /p:Configuration=Debug /p:Platform=ARM64
+msbuild a222.vcxproj /p:Configuration=Debug /p:Platform=ARM64
+
+# 生成未签名产物（CI 默认方式，跳过 SignTool 和 Inf2Cat）
+msbuild a222.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false
 ```
 
 也可以在 VS IDE 里直接打开 `a222.sln` 选 `Release | ARM64` 构建。
@@ -32,7 +43,7 @@ msbuild a222.sln /p:Configuration=Debug /p:Platform=ARM64
 产物目录：`ARM64\Release\a222\`（或 `ARM64\Debug\a222\`），包含：
 - `a222.sys` — 驱动二进制
 - `a222.inf` — 由 `a222.inx` 经 `StampInf` 生成的安装文件
-- `a222.cat` — `Inf2Cat` 生成的 catalog（WDK 默认用本机自动创建的测试证书签名）
+- `a222.cat` — `Inf2Cat` 生成的 catalog（未签名构建不含此文件）
 - `ARM64\Release\a222.pdb` — 调试符号
 
 ---
@@ -47,11 +58,25 @@ msbuild a222.sln /p:Configuration=Debug /p:Platform=ARM64
 bcdedit /set testsigning on
 ```
 
-如果是在另一台机器上编译，需要把编译机的测试证书（或你自己用 `signtool` 签的证书）导出为 `.cer`，在目标机导入到 `Root` 和 `TrustedPublisher`：
+### 给未签名产物（含 CI 下载包）自签
+
+CI 产出的 `a222-ARM64-*-unsigned` 只包含未签名的 `a222.sys` + `a222.inf`（及 `a222.pdb`），用户自行用测试证书签名后安装：
+
+```powershell
+# 1. 生成本机代码签名测试证书（首次）
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=a222 Test" -CertStoreLocation Cert:\CurrentUser\My
+Export-Certificate -Cert $cert -FilePath a222-test.cer
+
+# 2. 生成 catalog 并签名（需 WDK 的 inf2cat / signtool）
+inf2cat /driver:. /os:10_VB_ARM64
+signtool sign /v /s My /n "a222 Test" /fd SHA256 a222.sys a222.cat
+```
+
+在目标机导入证书到 `Root` 和 `TrustedPublisher`：
 
 ```cmd
-certutil -addstore Root test.cer
-certutil -addstore TrustedPublisher test.cer
+certutil -addstore Root a222-test.cer
+certutil -addstore TrustedPublisher a222-test.cer
 ```
 
 ### 安装 / 更新 / 卸载
@@ -79,16 +104,19 @@ drvload a222.inf
 
 ## 4. 运行纯 C 单元测试
 
-`hns3_proto.h` 不依赖 WDK，和 `tests/test_proto.c` 一起用 `-std=c11 -Wall -Wextra -Werror` 编译：
+`hns3_proto.h` 不依赖 WDK，Windows 和 Linux 下都能直接编跑：
+
+```cmd
+:: Windows (Developer Command Prompt, nmake + cl, /std:c11 /W4 /WX)
+cd tests
+nmake /nologo /f Makefile.nmake test
+nmake /nologo /f Makefile.nmake clean
+```
 
 ```bash
-# 本机架构
+# Linux / WSL (gcc, -std=c11 -Wall -Wextra -Werror)
 make -C tests test
-
-# ARM64 静态编译 + qemu-aarch64 模拟跑
 make -C tests test-arm64
-
-# 清理
 make -C tests clean
 ```
 
