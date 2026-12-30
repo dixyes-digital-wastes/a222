@@ -1387,6 +1387,43 @@ static void test_vlan_8021q_helpers(void) {
     ASSERT_TRUE(!hns3_vlan_pf_filter_pos(4096u, &off, &bidx, &mask));
 }
 
+static void test_rx_gro_decode(void) {
+    hns3_rx_gro_info_t g;
+
+    /* Normal non-GRO packet */
+    hns3_rx_gro_decode(0x00000003u, 0x00000020u, &g);
+    ASSERT_TRUE(!g.is_gro);
+    ASSERT_EQ(g.gro_size, 0u);
+    ASSERT_EQ(g.gro_count, 0u);
+
+    /* Single-segment GRO metadata (gro_count == 1) -> not coalesced */
+    hns3_rx_gro_decode((1460u << HNS3_RXD_GRO_SIZE_SHIFT) | 3u,
+                       (1u << HNS3_RXD_GRO_COUNT_SHIFT), &g);
+    ASSERT_TRUE(!g.is_gro);
+    ASSERT_EQ(g.gro_size, 1460u);
+    ASSERT_EQ(g.gro_count, 1u);
+
+    /* Coalesced 16-segment IPv4 TCP packet (MSS=1460, normal incrementing IP-ID) */
+    hns3_rx_gro_decode((1460u << HNS3_RXD_GRO_SIZE_SHIFT) | 3u,
+                       (16u << HNS3_RXD_GRO_COUNT_SHIFT), &g);
+    ASSERT_TRUE(g.is_gro);
+    ASSERT_EQ(g.gro_size, 1460u);
+    ASSERT_EQ(g.gro_count, 16u);
+    ASSERT_TRUE(!g.is_fixid);
+    ASSERT_TRUE(!g.is_ecn);
+
+    /* Coalesced 44-segment max 64KB with FIXID + ECN bits */
+    hns3_rx_gro_decode((1448u << HNS3_RXD_GRO_SIZE_SHIFT) | 3u,
+                       (44u << HNS3_RXD_GRO_COUNT_SHIFT) |
+                           HNS3_RXD_GRO_FIXID_BIT | HNS3_RXD_GRO_ECN_BIT,
+                       &g);
+    ASSERT_TRUE(g.is_gro);
+    ASSERT_EQ(g.gro_size, 1448u);
+    ASSERT_EQ(g.gro_count, 44u);
+    ASSERT_TRUE(g.is_fixid);
+    ASSERT_TRUE(g.is_ecn);
+}
+
 int main(void) {
     RUN_TEST(test_struct_layout);
     RUN_TEST(test_csq_next_index);
@@ -1420,6 +1457,7 @@ int main(void) {
     RUN_TEST(test_mdio_phy_helpers);
     RUN_TEST(test_misc_reset_classify);
     RUN_TEST(test_vlan_8021q_helpers);
+    RUN_TEST(test_rx_gro_decode);
 
     TEST_SUMMARY();
     return tf_tests_failed == 0 ? 0 : 1;

@@ -1533,4 +1533,48 @@ static inline hns3_bool_t hns3_vlan_pf_filter_pos(
     return HNS3_TRUE;
 }
 
+/* ---------- Stage 6: Hardware GRO / RSC RX helpers (HNS3 v2) ---------- */
+
+#define HNS3_RXD_GRO_COUNT_SHIFT 24u
+#define HNS3_RXD_GRO_COUNT_MASK  0x3Fu
+#define HNS3_RXD_GRO_FIXID_BIT   (1u << 30)
+#define HNS3_RXD_GRO_ECN_BIT     (1u << 31)
+#define HNS3_RXD_GRO_SIZE_SHIFT  16u
+#define HNS3_RXD_GRO_SIZE_MASK   0x3FFFu
+#define HNS3_MAX_GRO_PKT_LEN     65535u
+
+typedef struct hns3_rx_gro_info {
+    hns3_bool_t is_gro;
+    uint16_t gro_size;
+    uint16_t gro_count;
+    hns3_bool_t is_fixid;
+    hns3_bool_t is_ecn;
+} hns3_rx_gro_info_t;
+
+/* Decode HNS3 v2 HW GRO metadata from the last (FE=1) RX descriptor.
+ * Mirrors Linux hns3_set_gro_and_checksum: gro_size > 0 && gro_count > 1
+ * indicates a hardware-coalesced TCP segment. */
+static inline void hns3_rx_gro_decode(
+    uint32_t bd_base_info,
+    uint32_t l234_info,
+    hns3_rx_gro_info_t *out
+) {
+    uint16_t gro_size;
+    uint16_t gro_count;
+
+    if (out == NULL) {
+        return;
+    }
+
+    HNS3_MEMZERO(out, sizeof(*out));
+    gro_size = (uint16_t)((bd_base_info >> HNS3_RXD_GRO_SIZE_SHIFT) & HNS3_RXD_GRO_SIZE_MASK);
+    gro_count = (uint16_t)((l234_info >> HNS3_RXD_GRO_COUNT_SHIFT) & HNS3_RXD_GRO_COUNT_MASK);
+
+    out->gro_size = gro_size;
+    out->gro_count = gro_count;
+    out->is_fixid = ((l234_info & HNS3_RXD_GRO_FIXID_BIT) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    out->is_ecn = ((l234_info & HNS3_RXD_GRO_ECN_BIT) != 0u) ? HNS3_TRUE : HNS3_FALSE;
+    out->is_gro = (gro_size > 0u && gro_count > 1u) ? HNS3_TRUE : HNS3_FALSE;
+}
+
 #endif /* HNS3_PROTO_H */
