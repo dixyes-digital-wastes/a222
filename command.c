@@ -8,6 +8,7 @@
 
 C_ASSERT(sizeof(A222CmdDesc) == 32);
 C_ASSERT(sizeof(A222CmdDesc) == sizeof(hns3_cmd_desc_t));
+C_ASSERT(sizeof(A222MDIOCfgCmd) == 24);
 C_ASSERT(sizeof(ULONG) == sizeof(uint32_t));
 C_ASSERT(sizeof(USHORT) == sizeof(uint16_t));
 
@@ -49,17 +50,18 @@ NTSTATUS InitCommandQueue(
 
         A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_L, pa.LowPart);
         A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_H, pa.HighPart);
-        A222WriteReg(adapter, A222_CSQ_DEPTH_REG,
-            A222_CMQ_DESC_NUM >> A222_CMQ_DESC_NUM_SHIFT |
-                A222_CMQ_ENABLE
-        );
+        // Bit 16 of CSQ_DEPTH_REG is SW_RST_RDY (must remain 0 during normal operation).
+        ULONG depthVal = (ULONG)A222_CMQ_DESC_NUM >> A222_CMQ_DESC_NUM_SHIFT;
+        A222WriteReg(adapter, A222_CSQ_DEPTH_REG, depthVal);
         A222WriteReg(adapter, A222_CSQ_TAIL_REG, 0);
         A222WriteReg(adapter, A222_CSQ_HEAD_REG, 0);
 
         KeInitializeSpinLock(&adapter->CSQ.lock);
         adapter->CSQ.queue = (A222CmdDesc *)va;
+        adapter->CSQ.queuePa = pa;
         adapter->CSQ.nextToUse = 0;
         adapter->CSQ.usTimeout = 1000; // 1ms
+        InterlockedExchange(&adapter->CSQ.disabled, 0);
     }
 
     // CRQ 没用到，先不写了
@@ -67,6 +69,46 @@ NTSTATUS InitCommandQueue(
 out:
     TraceExitResult(status);
     return status;
+}
+
+NTSTATUS ReinitCommandQueue(
+    _In_ A222_ADAPTER *adapter
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL || adapter->CSQ.queue == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&adapter->CSQ.lock, &oldIrql);
+
+    RtlZeroMemory(adapter->CSQ.queue, A222_CMQ_DESC_NUM * sizeof(A222CmdDesc));
+    adapter->CSQ.nextToUse = 0;
+    KeMemoryBarrier();
+
+    // Preserve A222_COMM_NIC_SW_RST_RDY (bit 16) across reset/resume handshake.
+    ULONG swRstRdy = A222ReadReg(adapter, A222_CSQ_DEPTH_REG) & A222_COMM_NIC_SW_RST_RDY;
+    ULONG depthVal = ((ULONG)A222_CMQ_DESC_NUM >> A222_CMQ_DESC_NUM_SHIFT) | swRstRdy;
+
+    A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_L, adapter->CSQ.queuePa.LowPart);
+    A222WriteReg(adapter, A222_CSQ_BASEADDR_REG_H, (ULONG)adapter->CSQ.queuePa.HighPart);
+    A222WriteReg(adapter, A222_CSQ_DEPTH_REG, depthVal);
+    A222WriteReg(adapter, A222_CSQ_TAIL_REG, 0);
+    A222WriteReg(adapter, A222_CSQ_HEAD_REG, 0);
+    KeMemoryBarrier();
+
+    InterlockedExchange(&adapter->CSQ.disabled, 0);
+    KeReleaseSpinLock(&adapter->CSQ.lock, oldIrql);
+
+    return STATUS_SUCCESS;
+}
+
+VOID SetCommandQueueDisabled(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BOOLEAN disabled
+) {
+    if (adapter != NULL) {
+        InterlockedExchange(&adapter->CSQ.disabled, disabled ? 1 : 0);
+    }
 }
 
 VOID StopCommandQueue(
@@ -82,6 +124,8 @@ VOID StopCommandQueue(
         KeAcquireSpinLock(&adapter->CSQ.lock, &oldIrql);
     }
 
+    InterlockedExchange(&adapter->CSQ.disabled, 1);
+
     if (adapter->ConfRegBase != NULL) {
         A222WriteReg(adapter, A222_CSQ_DEPTH_REG, 0);
         A222WriteReg(adapter, A222_CSQ_TAIL_REG, 0);
@@ -92,6 +136,7 @@ VOID StopCommandQueue(
     }
 
     adapter->CSQ.queue = NULL;
+    adapter->CSQ.queuePa.QuadPart = 0;
     adapter->CSQ.nextToUse = 0;
 
     if (lockHeld) {
@@ -127,8 +172,10 @@ NTSTATUS ExecuteCommandsSyncEx(
 
     KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
 
-    if (cmdQueue->queue == NULL) {
-        status = STATUS_INVALID_DEVICE_STATE;
+    if (cmdQueue->queue == NULL ||
+        adapter->ConfRegBase == NULL ||
+        InterlockedCompareExchange(&cmdQueue->disabled, 0, 0) != 0) {
+        status = STATUS_DEVICE_NOT_READY;
         goto out;
     }
 
@@ -644,4 +691,184 @@ NTSTATUS BindRingToVectorSync(
     payload[23] = (BYTE)((vectorId >> 8) & 0xFF);
 
     return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1, 0);
+}
+
+NTSTATUS TriggerPfFuncResetSync(
+    _In_ A222_ADAPTER *adapter
+) {
+    if (adapter == NULL || adapter->ConfRegBase == NULL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+
+    A222CmdDesc cmdDesc;
+    RtlZeroMemory(&cmdDesc, sizeof(cmdDesc));
+    cmdDesc.opcode = A222_OPC_CFG_RST_TRIGGER;
+    cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN;
+
+    BYTE *payload = (BYTE *)cmdDesc.data;
+    payload[0] = (BYTE)A222_CFG_RESET_FUNC_BIT; // PF function reset
+    payload[1] = 0u; // vfid 0 = PF itself
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1u, 50000u);
+    }
+
+    // HCLGE_COMM_CMDQ_CFG_RST_TIMEOUT = 1s at PASSIVE_LEVEL without holding CSQ spinlock.
+    A222CmdQueue *cmdQueue = &adapter->CSQ;
+    KIRQL oldIrql;
+    USHORT oldNextToUse = 0u;
+    USHORT newNextToUse = 0u;
+
+    KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
+    if (cmdQueue->queue == NULL ||
+        adapter->ConfRegBase == NULL ||
+        InterlockedCompareExchange(&cmdQueue->disabled, 0, 0) != 0) {
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        return STATUS_DEVICE_NOT_READY;
+    }
+
+    oldNextToUse = cmdQueue->nextToUse;
+    if (!hns3_csq_copy_in(
+            (hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (const hns3_cmd_desc_t *)&cmdDesc,
+            1u,
+            &newNextToUse)) {
+        KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    KeMemoryBarrier();
+    A222WriteReg(adapter, A222_CSQ_TAIL_REG, newNextToUse);
+    cmdQueue->nextToUse = newNextToUse;
+    KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+
+    BOOLEAN commandDone = FALSE;
+    for (ULONG us = 0u; us < 200u; us += 10u) {
+        if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
+            commandDone = TRUE;
+            break;
+        }
+        KeStallExecutionProcessor(10u);
+    }
+
+    if (!commandDone) {
+        LARGE_INTEGER delay1ms;
+        delay1ms.QuadPart = -10000LL; // 1ms
+        for (ULONG ms = 0u; ms < 1000u; ms++) {
+            if (A222ReadReg(adapter, A222_CSQ_HEAD_REG) == newNextToUse) {
+                commandDone = TRUE;
+                break;
+            }
+            KeDelayExecutionThread(KernelMode, FALSE, &delay1ms);
+        }
+    }
+
+    if (!commandDone) {
+        ULONG head = A222ReadReg(adapter, A222_CSQ_HEAD_REG);
+        A222LogError(
+            "TriggerPfFuncResetSync CSQ timeout: head=%lu tail=%u (1000ms)\n",
+            head,
+            newNextToUse
+        );
+        return STATUS_TIMEOUT;
+    }
+
+    KeMemoryBarrier();
+    KeAcquireSpinLock(&cmdQueue->lock, &oldIrql);
+    if (cmdQueue->queue != NULL) {
+        (VOID)hns3_csq_copy_out(
+            (const hns3_cmd_desc_t *)cmdQueue->queue,
+            A222_CMQ_DESC_NUM,
+            oldNextToUse,
+            (hns3_cmd_desc_t *)&cmdDesc,
+            1u
+        );
+    }
+    KeReleaseSpinLock(&cmdQueue->lock, oldIrql);
+
+    USHORT errIdx = 0u;
+    USHORT fwRet = hns3_csq_first_error((const hns3_cmd_desc_t *)&cmdDesc, 1u, &errIdx);
+    if (fwRet != 0u) {
+        A222LogError("TriggerPfFuncResetSync FW error: ret=%u\n", fwRet);
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS SendPfResetDoneSync(
+    _In_ A222_ADAPTER *adapter
+) {
+    A222CmdDesc cmdDesc;
+    RtlZeroMemory(&cmdDesc, sizeof(cmdDesc));
+    cmdDesc.opcode = A222_OPC_PF_RST_DONE;
+    cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN;
+
+    BYTE *payload = (BYTE *)cmdDesc.data;
+    payload[0] = 0x01u; // HCLGE_PF_RESET_DONE_BIT
+
+    return ExecuteCommandsSyncEx(adapter, &adapter->CSQ, &cmdDesc, 1u, 0u, TRUE, NULL);
+}
+
+NTSTATUS MDIOReadSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE phyId,
+    _In_ BYTE regAddr,
+    _Out_ USHORT *data
+) {
+    if (data == NULL || phyId >= HNS3_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    *data = 0u;
+
+    A222CmdDesc cmdDesc;
+    RtlZeroMemory(&cmdDesc, sizeof(cmdDesc));
+    cmdDesc.opcode = A222_OPC_MDIO_CONFIG;
+    cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN | A222_CMD_FLAG_WR;
+
+    A222MDIOCfgCmd *req = (A222MDIOCfgCmd *)cmdDesc.data;
+    req->ctrlBit = hns3_mdio_ctrl_byte(HNS3_TRUE);
+    req->phyId = (BYTE)(phyId & 0x1Fu);
+    req->phyAddr = (BYTE)(regAddr & 0x1Fu);
+
+    NTSTATUS status = ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1u, 5000u);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    if ((req->status & 0x0001u) != 0u) {
+        A222LogError("MDIOReadSync(phy=%u reg=0x%02x) HW status error=0x%04x\n",
+            phyId, regAddr, req->status);
+        return STATUS_IO_DEVICE_ERROR;
+    }
+
+    *data = req->dataRead;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS MDIOWriteSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE phyId,
+    _In_ BYTE regAddr,
+    _In_ USHORT data
+) {
+    if (phyId >= HNS3_MDIO_MAX_PHY_ADDR || regAddr >= 32u) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    A222CmdDesc cmdDesc;
+    RtlZeroMemory(&cmdDesc, sizeof(cmdDesc));
+    cmdDesc.opcode = A222_OPC_MDIO_CONFIG;
+    cmdDesc.flags = A222_CMD_FLAG_NO_INTR | A222_CMD_FLAG_IN;
+
+    A222MDIOCfgCmd *req = (A222MDIOCfgCmd *)cmdDesc.data;
+    req->ctrlBit = hns3_mdio_ctrl_byte(HNS3_FALSE);
+    req->phyId = (BYTE)(phyId & 0x1Fu);
+    req->phyAddr = (BYTE)(regAddr & 0x1Fu);
+    req->dataWrite = data;
+
+    return ExecuteCommandsSync(adapter, &adapter->CSQ, &cmdDesc, 1u, 5000u);
 }

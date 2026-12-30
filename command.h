@@ -48,8 +48,10 @@ typedef struct _A222CmdQueue
 {
     KSPIN_LOCK lock;
     A222CmdDesc *queue;
+    PHYSICAL_ADDRESS queuePa;
     USHORT nextToUse;
     USHORT usTimeout; // default timeout in microseconds
+    volatile LONG disabled;
 } A222CmdQueue;
 
 typedef struct _A222FirmwareVersion
@@ -158,6 +160,15 @@ NTSTATUS InitCommandQueue(
     _In_ A222_ADAPTER *adapter
 );
 
+NTSTATUS ReinitCommandQueue(
+    _In_ A222_ADAPTER *adapter
+);
+
+VOID SetCommandQueueDisabled(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BOOLEAN disabled
+);
+
 VOID StopCommandQueue(
     _In_ A222_ADAPTER *adapter
 );
@@ -240,9 +251,24 @@ NTSTATUS SetTQPMapSync(
     _In_ BOOLEAN isPF
 );
 
+NTSTATUS TriggerPfFuncResetSync(
+    _In_ A222_ADAPTER *adapter
+);
+
+NTSTATUS SendPfResetDoneSync(
+    _In_ A222_ADAPTER *adapter
+);
+
 NTSTATUS MDIOReadSync(
     _In_ A222_ADAPTER *adapter,
     _In_ BYTE phyId,
-    _In_ BYTE phyAddr,
+    _In_ BYTE regAddr,
     _Out_ USHORT *data
+);
+
+NTSTATUS MDIOWriteSync(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE phyId,
+    _In_ BYTE regAddr,
+    _In_ USHORT data
 );
