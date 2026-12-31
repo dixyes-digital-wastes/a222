@@ -1,7 +1,7 @@
 #include "precomp.h"
 
 #include <initguid.h>
-#include "a222_ioctl.h"
+#include "../include/a222_ioctl.h"
 #include "adapter.h"
 #include "device.h"
 #include "hw_init.h"

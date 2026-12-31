@@ -10,8 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../a222_ioctl.h"
-#include "../a222_proto.h"
+#include "../include/a222_ioctl.h"
+#include "../a222/a222_proto.h"
 
 #define A222_DIAG_MAX_ADAPTERS 16
 #define A222_DIAG_PATH_LEN     512
