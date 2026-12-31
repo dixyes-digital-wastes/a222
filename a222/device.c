@@ -781,6 +781,12 @@ static NTSTATUS ReleaseHardware(
 
     InterlockedExchange(&adapter->PendingResetBits, 0);
     InterlockedExchange(&adapter->ResetInProgress, 0);
+    adapter->DimEnabled = FALSE;
+    for (ULONG q = 0u; q < A222_MAX_QUEUES; q++) {
+        A222DimInit(&adapter->RxDim[q], 0u);
+        A222DimInit(&adapter->TxDim[q], 1u);
+        adapter->DataVectorEvents[q] = 0ULL;
+    }
     adapter->HardwareInitialized = FALSE;
     adapter->Suspended = FALSE;
     adapter->InD0 = FALSE;

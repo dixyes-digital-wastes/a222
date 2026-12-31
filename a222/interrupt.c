@@ -131,10 +131,32 @@ static VOID EvtDataInterruptDpc(
     ULONG qIdx = interrupt->VectorId - 1u;
     A222_TX_QUEUE *tx = NULL;
     A222_RX_QUEUE *rx = NULL;
+    ULONG64 txPkts = 0ULL;
+    ULONG64 txBytes = 0ULL;
+    ULONG64 rxPkts = 0ULL;
+    ULONG64 rxBytes = 0ULL;
 
     KeAcquireSpinLockAtDpcLevel(&adapter->RingStateLock);
     tx = adapter->TxQueues[qIdx];
     rx = adapter->RxQueues[qIdx];
+    if (adapter->DimEnabled && adapter->ConfRegBase != NULL) {
+        A222TxQueueGetDimStats(tx, &txPkts, &txBytes);
+        A222RxQueueGetDimStats(rx, &rxPkts, &rxBytes);
+
+        ULONG64 nowUs = KeQueryInterruptTime() / 10ULL;
+        ULONG64 events = ++adapter->DataVectorEvents[qIdx];
+        ULONG vecBase = A222DataVectorRegBase(interrupt->VectorId);
+        uint16_t newGlReg = 0u;
+
+        if (rx != NULL &&
+            A222DimEvaluate(&adapter->RxDim[qIdx], 0u, nowUs, rxPkts, rxBytes, events, &newGlReg)) {
+            A222WriteReg(adapter, vecBase + A222_VECTOR_GL0_OFFSET, (ULONG)newGlReg);
+        }
+        if (tx != NULL &&
+            A222DimEvaluate(&adapter->TxDim[qIdx], 1u, nowUs, txPkts, txBytes, events, &newGlReg)) {
+            A222WriteReg(adapter, vecBase + A222_VECTOR_GL1_OFFSET, (ULONG)newGlReg);
+        }
+    }
     KeReleaseSpinLockFromDpcLevel(&adapter->RingStateLock);
 
     // Vector V = q + 1 services TQP q (TX and RX). Leave the hardware vector
@@ -315,9 +337,24 @@ VOID A222ConfigureDataVector(
     // Mask vector before programming coalescing registers.
     A222WriteReg(adapter, base, 0u);
     // GL0 (RX) and GL1 (TX): 2us units on V2 (0 disables); RL disabled; do not touch QL.
-    ULONG glVal = adapter->IntGlRegVal;
-    A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, glVal);
-    A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, glVal);
+    ULONG gl0Val = adapter->IntGlRegVal;
+    ULONG gl1Val = adapter->IntGlRegVal;
+    if (adapter->DimEnabled && vectorId <= A222_MAX_QUEUES) {
+        ULONG qIdx = vectorId - 1u;
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        A222DimInit(&adapter->RxDim[qIdx], 0u);
+        A222DimInit(&adapter->TxDim[qIdx], 1u);
+        adapter->DataVectorEvents[qIdx] = 0ULL;
+        gl0Val = (ULONG)A222DimGetGlReg(&adapter->RxDim[qIdx], 0u);
+        gl1Val = (ULONG)A222DimGetGlReg(&adapter->TxDim[qIdx], 1u);
+        A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, gl0Val);
+        A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, gl1Val);
+        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    } else {
+        A222WriteReg(adapter, base + A222_VECTOR_GL0_OFFSET, gl0Val);
+        A222WriteReg(adapter, base + A222_VECTOR_GL1_OFFSET, gl1Val);
+    }
     A222WriteReg(adapter, base + A222_VECTOR_RL_OFFSET, 0u);
 }
 

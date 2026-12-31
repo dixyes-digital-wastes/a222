@@ -39,6 +39,12 @@ InitializeAdapterContext(
     InitializeListHead(&adapter->RxPools);
     KeInitializeSpinLock(&adapter->RingStateLock);
     KeInitializeMutex(&adapter->MacStateLock, 0u);
+    adapter->DimEnabled = FALSE;
+    for (ULONG q = 0u; q < A222_MAX_QUEUES; q++) {
+        A222DimInit(&adapter->RxDim[q], 0u);
+        A222DimInit(&adapter->TxDim[q], 1u);
+        adapter->DataVectorEvents[q] = 0ULL;
+    }
 
     A222GetDeviceContext(device)->Adapter = adapter;
 
@@ -430,8 +436,9 @@ VOID A222ReadRegistryConfig(
     adapter->ConfiguredTxPause = TRUE;
     adapter->ConfiguredRxPause = TRUE;
     adapter->IntModerationEnabled = TRUE;
-    adapter->IntModerationRate = A222_ITR_MINIMAL;
+    adapter->IntModerationRate = A222_ITR_ADAPTIVE;
     adapter->IntGlRegVal = A222_INT_GL_50K_REG_VAL;
+    adapter->DimEnabled = TRUE;
     adapter->ConfiguredSpeedDuplex = A222_SPEED_DUPLEX_AUTO;
     adapter->ConfiguredFecMode = A222_REG_FEC_AUTO;
     adapter->FiberSpeedForced = FALSE;
@@ -586,19 +593,21 @@ VOID A222ReadRegistryConfig(
         adapter->IntModerationEnabled = (intMod != 0u) ? TRUE : FALSE;
     }
     DECLARE_CONST_UNICODE_STRING(itrName, L"ITR");
-    ULONG itr = A222_ITR_MINIMAL;
+    ULONG itr = A222_ITR_ADAPTIVE;
     if (NT_SUCCESS(NetConfigurationQueryUlong(
             config,
             NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
             &itrName,
             &itr)) &&
-        itr <= A222_ITR_EXTREME) {
+        itr <= A222_ITR_ADAPTIVE) {
         adapter->IntModerationRate = itr;
     }
     adapter->IntGlRegVal = A222IntGlRegValV2(
         adapter->IntModerationEnabled ? A222_TRUE : A222_FALSE,
         adapter->IntModerationRate
     );
+    adapter->DimEnabled = (adapter->IntModerationEnabled &&
+        adapter->IntModerationRate == A222_ITR_ADAPTIVE) ? TRUE : FALSE;
 
     // *SpeedDuplex (0=Auto, 1..4=10/100 H/F, 6=1G Full, 7=10G Full, 8=25G Full)
     DECLARE_CONST_UNICODE_STRING(speedDupName, L"*SpeedDuplex");
@@ -638,7 +647,7 @@ VOID A222ReadRegistryConfig(
     adapter->RegistryConfigRead = TRUE;
 
     A222LogInfo(
-        "Registry config: MTU=%lu FlowCtrl=%lu(tx=%u rx=%u) IntMod=%u ITR=%lu(GL=0x%lx/%luus) SpeedDup=%lu FecMode=%lu Allow25GNoPll=%u 8021Q=(prio=%u vlan=%u staticVid=%u) MacOverride=%u\n",
+        "Registry config: MTU=%lu FlowCtrl=%lu(tx=%u rx=%u) IntMod=%u ITR=%lu(GL=0x%lx/%luus Dim=%u) SpeedDup=%lu FecMode=%lu Allow25GNoPll=%u 8021Q=(prio=%u vlan=%u staticVid=%u) MacOverride=%u\n",
         adapter->MtuSize,
         adapter->ConfiguredFlowControl,
         adapter->ConfiguredTxPause ? 1u : 0u,
@@ -647,6 +656,7 @@ VOID A222ReadRegistryConfig(
         adapter->IntModerationRate,
         adapter->IntGlRegVal,
         adapter->IntGlRegVal * 2u,
+        adapter->DimEnabled ? 1u : 0u,
         adapter->ConfiguredSpeedDuplex,
         adapter->ConfiguredFecMode,
         adapter->Allow25GWithoutPllHelper ? 1u : 0u,

@@ -188,6 +188,19 @@ static HANDLE OpenDevicePath(const char *path, DWORD desiredAccess) {
     return handle;
 }
 
+static const char *GetItrName(UINT8 itr) {
+    switch (itr) {
+    case A222_DIAG_ITR_OFF:      return "Off";
+    case A222_DIAG_ITR_MINIMAL:  return "Minimal";
+    case A222_DIAG_ITR_LOW:      return "Low";
+    case A222_DIAG_ITR_MEDIUM:   return "Medium";
+    case A222_DIAG_ITR_HIGH:     return "High";
+    case A222_DIAG_ITR_EXTREME:  return "Extreme";
+    case A222_DIAG_ITR_ADAPTIVE: return "Adaptive";
+    default:                     return "Unknown";
+    }
+}
+
 static const char *GetMediaName(UINT8 media) {
     switch (media) {
     case A222_DIAG_MEDIA_FIBER:     return "FIBER";
@@ -263,9 +276,10 @@ static int CmdInfo(const char *path, int idx) {
         info.CurrentSpeedMbps,
         info.FullDuplex ? "Full" : "Half",
         info.TxPauseEnabled, info.RxPauseEnabled, info.ConfiguredFlowControl);
-    printf("    Queues: %u/%u  MTU=%u  RxBuf=%u  HwGro=%u  IntMod=%u(ITR=%u GL=0x%X/%uus)\n",
+    printf("    Queues: %u/%u  MTU=%u  RxBuf=%u  HwGro=%u  IntMod=%u(ITR=%u (%s), GL0=%uus / GL1=%uus)\n",
         info.ActiveQueueCount, info.TqpNum, info.MtuSize, info.RxBufSize, info.HwGroEnabled,
-        info.IntModerationEnabled, info.IntModerationRate, info.IntGlRegVal, info.IntGlRegVal * 2u);
+        info.IntModerationEnabled, info.IntModerationRate, GetItrName(info.IntModerationRate),
+        (unsigned int)info.RxGlReg * 2u, (unsigned int)info.TxGlReg * 2u);
     if (info.MediaType == A222_DIAG_MEDIA_FIBER) {
         printf("    SFP(0x7104): active=%u Mbps ability=0x%08X modType=0x%X fec=%u(cap=0x%X) an=%u(cap=%u) lanes=%u\n",
             info.SfpActiveSpeed, info.SfpSpeedAbility, info.SfpModuleType,

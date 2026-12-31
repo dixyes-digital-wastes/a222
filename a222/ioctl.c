@@ -11,7 +11,7 @@
 
 C_ASSERT(A222_DIAG_MAX_MAC_STATS == A222_MAC_STATS_MAX_NUM_V2);
 C_ASSERT(A222_DIAG_MAX_QUEUES == A222_MAX_QUEUES);
-C_ASSERT(sizeof(A222_DIAG_INFO) == 88);
+C_ASSERT(sizeof(A222_DIAG_INFO) == 92);
 C_ASSERT(sizeof(A222_DIAG_HW_STATS) == 984);
 C_ASSERT(sizeof(A222_DIAG_SFP_EEPROM) == 672);
 
@@ -195,6 +195,17 @@ static NTSTATUS HandleGetInfo(
     out->SfpAutoneg = adapter->SfpAutoneg;
     out->SfpAutonegAbility = adapter->SfpAutonegAbility;
     out->SfpLaneNum = adapter->SfpLaneNum;
+    out->DimEnabled = adapter->DimEnabled ? 1u : 0u;
+    if (adapter->DimEnabled) {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&adapter->RingStateLock, &oldIrql);
+        out->RxGlReg = A222DimGetGlReg(&adapter->RxDim[0], 0u);
+        out->TxGlReg = A222DimGetGlReg(&adapter->TxDim[0], 1u);
+        KeReleaseSpinLock(&adapter->RingStateLock, oldIrql);
+    } else {
+        out->RxGlReg = (UINT16)adapter->IntGlRegVal;
+        out->TxGlReg = (UINT16)adapter->IntGlRegVal;
+    }
 
     KeReleaseMutex(&adapter->MacStateLock, FALSE);
 

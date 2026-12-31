@@ -1664,6 +1664,8 @@ static void TestInfTuningHelpers(void) {
     ASSERT_EQ(A222IntGlRegValV2(A222_TRUE, A222_ITR_MEDIUM), 0x32u);
     ASSERT_EQ(A222IntGlRegValV2(A222_TRUE, A222_ITR_HIGH), 0x3Eu);
     ASSERT_EQ(A222IntGlRegValV2(A222_TRUE, A222_ITR_EXTREME), 0x7Du);
+    ASSERT_EQ(A222IntGlRegValV2(A222_TRUE, A222_ITR_ADAPTIVE), 0x0Au);
+    ASSERT_EQ(A222IntGlRegValV2(A222_FALSE, A222_ITR_ADAPTIVE), 0u);
 
     /* *SpeedDuplex resolution on Fiber (0x0003 = 1G|10G) */
     A222SpeedDuplexPlan sp;

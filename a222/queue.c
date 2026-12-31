@@ -5,6 +5,7 @@
 #include "command.h"
 #include "device.h"
 #include "a222_proto.h"
+#include "dim.h"
 #include "hw_init.h"
 #include "interrupt.h"
 #include "queue.h"
@@ -13,7 +14,7 @@
 
 #define A222_MIN_TQP_DESC_NUM      72u
 #define A222_MAX_RX_DESC_NUM       1024u
-#define A222_TX_PAD_BUF_SIZE       64u
+#define A222_TX_PAD_BUF_SIZE       128u
 #define A222_TX_BOUNCE_SLOTS       4u
 #define A222_TX_BOUNCE_BUF_SIZE    65536u
 #define A222_TX_NO_BOUNCE_SLOT     0xFFu
@@ -33,6 +34,7 @@ C_ASSERT(NetPacketHashProtocolTypeTcp == A222_RSS_PROTO_TCP);
 C_ASSERT(NetPacketHashProtocolTypeUdp == A222_RSS_PROTO_UDP);
 C_ASSERT(NetPacketTxIeee8021qActionFlagPriorityRequired == A222_TX_VLAN_FLAG_PRIORITY);
 C_ASSERT(NetPacketTxIeee8021qActionFlagVlanRequired == A222_TX_VLAN_FLAG_VLAN);
+C_ASSERT(A222_TX_PAD_BUF_SIZE >= A222_MIN_TUN_TX_LEN);
 
 struct _A222_TX_QUEUE
 {
@@ -62,6 +64,9 @@ struct _A222_TX_QUEUE
     USHORT NextToUse;
     USHORT NextToClean;
     BOOLEAN Started;
+
+    ULONG64 TxPackets;
+    ULONG64 TxBytes;
 
     volatile LONG NotificationArmed;
 };
@@ -123,6 +128,9 @@ struct _A222_RX_QUEUE
     BOOLEAN Primed;
     BOOLEAN DropUntilFe;
     BOOLEAN Started;
+
+    ULONG64 RxPackets;
+    ULONG64 RxBytes;
 
     volatile LONG NotificationArmed;
 };
@@ -864,6 +872,8 @@ static VOID EvtTxQueueAdvance(
 
     // Step B: Submit new packets into HW TX descriptors.
     ULONG submittedBds = 0u;
+    ULONG64 txBatchPkts = 0u;
+    ULONG64 txBatchBytes = 0u;
     while (pr->NextIndex != pr->EndIndex) {
         NET_PACKET *pkt = NetRingGetPacketAtIndex(pr, pr->NextIndex);
 
@@ -1116,6 +1126,8 @@ static VOID EvtTxQueueAdvance(
                 tx->PacketBounceSlot[pr->NextIndex] = slot;
                 tx->PacketBdCounts[pr->NextIndex] = 1u;
                 submittedBds += 1u;
+                txBatchPkts++;
+                txBatchBytes += totalLen;
             } else {
                 if (A222RingFreeCount(tx->NextToUse, tx->NextToClean, tx->DescCount) < nonEmptyFrags) {
                     break;
@@ -1184,6 +1196,8 @@ static VOID EvtTxQueueAdvance(
                 tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
                 tx->PacketBdCounts[pr->NextIndex] = nonEmptyFrags;
                 submittedBds += nonEmptyFrags;
+                txBatchPkts++;
+                txBatchBytes += totalLen;
             }
 
             fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
@@ -1192,7 +1206,94 @@ static VOID EvtTxQueueAdvance(
         }
 
         // Non-TSO TX path.
-        BOOLEAN needPad = (totalLen < A222_MIN_TX_LEN) ? TRUE : FALSE;
+        // Hoist HNS3 rev2 non-encapsulated UDP tunnel-port erratum detection (dst port
+        // 4789 VXLAN, 4790 VXLAN-GPE, 6081 Geneve) before padding & BD-count math:
+        // rev2 silicon requires both SW UDP checksum completion and >= 65-byte wire len.
+        BOOLEAN isV2UdpBug = FALSE;
+        USHORT v2UdpDstPort = 0u;
+        if (tx->VirtualAddressExt.Enabled) {
+            BOOLEAN layoutUdp = (
+                (NetPacketIsIpv4(pkt) || NetPacketIsIpv6(pkt)) &&
+                pkt->Layout.Layer4Type == NetPacketLayer4TypeUdp)
+                ? TRUE : FALSE;
+            BOOLEAN udpPortChecked = FALSE;
+
+            if (layoutUdp) {
+                USHORT l2Len = (USHORT)pkt->Layout.Layer2HeaderLength;
+                USHORT l3Len = (USHORT)pkt->Layout.Layer3HeaderLength;
+                ULONG l4Off = (ULONG)l2Len + (ULONG)l3Len;
+                if (l2Len > 0u && l3Len > 0u && l4Off + 8u <= totalLen) {
+                    UCHAR portBytes[2];
+                    if (A222ReadPacketBytes(
+                            fr,
+                            pkt->FragmentIndex,
+                            pkt->FragmentCount,
+                            &tx->VirtualAddressExt,
+                            l4Off + 2u,
+                            portBytes,
+                            2u)) {
+                        udpPortChecked = TRUE;
+                        USHORT dstPort = (USHORT)(((USHORT)portBytes[0] << 8) | (USHORT)portBytes[1]);
+                        if (A222IsV2UdpCsumBugPort(dstPort)) {
+                            isV2UdpBug = TRUE;
+                            v2UdpDstPort = dstPort;
+                        }
+                    }
+                }
+            }
+
+            if (!udpPortChecked &&
+                (pkt->Layout.Layer4Type == NetPacketLayer4TypeUdp ||
+                 pkt->Layout.Layer4Type == NetPacketLayer4TypeUnspecified) &&
+                totalLen >= 42u &&
+                totalLen < A222_MIN_TUN_TX_LEN) {
+                UCHAR hdrBuf[A222_MIN_TUN_TX_LEN];
+                if (A222ReadPacketBytes(
+                        fr,
+                        pkt->FragmentIndex,
+                        pkt->FragmentCount,
+                        &tx->VirtualAddressExt,
+                        0u,
+                        hdrBuf,
+                        totalLen)) {
+                    ULONG off = 12u;
+                    USHORT etype = (USHORT)(((USHORT)hdrBuf[off] << 8) | (USHORT)hdrBuf[off + 1u]);
+                    off += 2u;
+                    for (ULONG vlanDepth = 0u;
+                         vlanDepth < 2u && (etype == 0x8100u || etype == 0x88A8u) && off + 4u <= totalLen;
+                         vlanDepth++) {
+                        etype = (USHORT)(((USHORT)hdrBuf[off + 2u] << 8) | (USHORT)hdrBuf[off + 3u]);
+                        off += 4u;
+                    }
+                    if (etype == 0x0800u && off + 20u <= totalLen) {
+                        ULONG ihl = (ULONG)(hdrBuf[off] & 0x0Fu) * 4u;
+                        UCHAR proto = hdrBuf[off + 9u];
+                        USHORT fragOff = (USHORT)((((USHORT)(hdrBuf[off + 6u] & 0x1Fu)) << 8) |
+                                                  (USHORT)hdrBuf[off + 7u]);
+                        if (ihl >= 20u && proto == 17u && fragOff == 0u && off + ihl + 8u <= totalLen) {
+                            USHORT dstPort = (USHORT)(((USHORT)hdrBuf[off + ihl + 2u] << 8) |
+                                                      (USHORT)hdrBuf[off + ihl + 3u]);
+                            if (A222IsV2UdpCsumBugPort(dstPort)) {
+                                isV2UdpBug = TRUE;
+                                v2UdpDstPort = dstPort;
+                            }
+                        }
+                    } else if (etype == 0x86DDu && off + 48u <= totalLen) {
+                        if (hdrBuf[off + 6u] == 17u) {
+                            USHORT dstPort = (USHORT)(((USHORT)hdrBuf[off + 42u] << 8) |
+                                                      (USHORT)hdrBuf[off + 43u]);
+                            if (A222IsV2UdpCsumBugPort(dstPort)) {
+                                isV2UdpBug = TRUE;
+                                v2UdpDstPort = dstPort;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        ULONG minTxLen = A222CalcMinTxFrameLen(isV2UdpBug ? 1u : 0u);
+        BOOLEAN needPad = (totalLen < minTxLen) ? TRUE : FALSE;
         USHORT neededBds = (USHORT)(nonEmptyFrags + (needPad ? 1u : 0u));
         BOOLEAN nonTsoBounce = (neededBds > A222_MAX_NON_TSO_BD_NUM || anyOversizeFrag) ? TRUE : FALSE;
         UCHAR bounceSlot = A222_TX_NO_BOUNCE_SLOT;
@@ -1308,37 +1409,26 @@ static VOID EvtTxQueueAdvance(
                 if (lengthsValid) {
                     // Rev2 silicon erratum: HW silently fails UDP checksum on non-encapsulated
                     // UDP packets with dst port 4789 (VXLAN), 4790 (VXLAN-GPE), or 6081 (Geneve).
-                    if (reqL4 && l4Type == A222_TXD_L4T_UDP && tx->VirtualAddressExt.Enabled) {
+                    // A222SwCompleteUdpChecksum reads the header UDP length so trailing zero
+                    // padding added below for minTxLen=65 does not corrupt the checksum.
+                    if (isV2UdpBug && reqL4 && l4Type == A222_TXD_L4T_UDP && tx->VirtualAddressExt.Enabled) {
                         ULONG l4Offset = (ULONG)l2Len + (ULONG)l3Len;
-                        UCHAR portBytes[2];
-                        if (A222ReadPacketBytes(
+                        if (!A222SwCompleteUdpChecksum(
                                 fr,
                                 pkt->FragmentIndex,
                                 pkt->FragmentCount,
                                 &tx->VirtualAddressExt,
-                                l4Offset + 2u,
-                                portBytes,
-                                2u)) {
-                            USHORT dstPort = (USHORT)(((USHORT)portBytes[0] << 8) | (USHORT)portBytes[1]);
-                            if (A222IsV2UdpCsumBugPort(dstPort)) {
-                                if (!A222SwCompleteUdpChecksum(
-                                        fr,
-                                        pkt->FragmentIndex,
-                                        pkt->FragmentCount,
-                                        &tx->VirtualAddressExt,
-                                        l4Offset,
-                                        totalLen)) {
-                                    A222LogError(
-                                        "TX queue %u: SW UDP checksum fallback failed for dstPort=%u\n",
-                                        tx->TqpId,
-                                        dstPort
-                                    );
-                                }
-                                reqL4 = FALSE;
-                                l4Type = A222_TXD_L4T_UNKNOWN;
-                                l4Len = 0u;
-                            }
+                                l4Offset,
+                                totalLen)) {
+                            A222LogError(
+                                "TX queue %u: SW UDP checksum fallback failed for dstPort=%u\n",
+                                tx->TqpId,
+                                v2UdpDstPort
+                            );
                         }
+                        reqL4 = FALSE;
+                        l4Type = A222_TXD_L4T_UNKNOWN;
+                        l4Len = 0u;
                     }
 
                     if (reqL3 || reqL4) {
@@ -1390,8 +1480,8 @@ static VOID EvtTxQueueAdvance(
 
             ULONG sendLen = totalLen;
             if (needPad) {
-                RtlZeroMemory(dst + totalLen, (SIZE_T)(A222_MIN_TX_LEN - totalLen));
-                sendLen = A222_MIN_TX_LEN;
+                RtlZeroMemory(dst + totalLen, (SIZE_T)(minTxLen - totalLen));
+                sendLen = minTxLen;
             }
 
             A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
@@ -1408,6 +1498,8 @@ static VOID EvtTxQueueAdvance(
             tx->PacketBounceSlot[pr->NextIndex] = bounceSlot;
             tx->PacketBdCounts[pr->NextIndex] = 1u;
             submittedBds += 1u;
+            txBatchPkts++;
+            txBatchBytes += totalLen;
         } else {
             USHORT written = 0u;
             for (USHORT k = 0u; k < pkt->FragmentCount; k++) {
@@ -1425,7 +1517,7 @@ static VOID EvtTxQueueAdvance(
                 d->tx.sendSize = (USHORT)frag->ValidLength;
                 if (written == 0u) {
                     d->tx.typeCSVLANTSOLen = typeCsVlanTsoLen;
-                    d->tx.paylenOL4Checksum = needPad ? A222_MIN_TX_LEN : totalLen;
+                    d->tx.paylenOL4Checksum = needPad ? minTxLen : totalLen;
                     A222ApplyTxVlanToDesc(d, insertVlan, txVlanTci, inlineHasVlan);
                 }
                 written++;
@@ -1439,7 +1531,7 @@ static VOID EvtTxQueueAdvance(
                 A222PacketDesc *d = &tqp->TxDesc[tx->NextToUse];
                 RtlZeroMemory(d, sizeof(*d));
                 d->addr = (UINT64)tx->PadBufferPa.QuadPart;
-                d->tx.sendSize = (USHORT)(A222_MIN_TX_LEN - totalLen);
+                d->tx.sendSize = (USHORT)(minTxLen - totalLen);
                 d->tx.txFlags = A222TxBdFlags(A222_TRUE);
                 tx->NextToUse = A222RingAdvance(tx->NextToUse, 1u, tx->DescCount);
             }
@@ -1447,6 +1539,8 @@ static VOID EvtTxQueueAdvance(
             tx->PacketBounceSlot[pr->NextIndex] = A222_TX_NO_BOUNCE_SLOT;
             tx->PacketBdCounts[pr->NextIndex] = neededBds;
             submittedBds += neededBds;
+            txBatchPkts++;
+            txBatchBytes += totalLen;
         }
 
         fr->NextIndex = NetRingAdvanceIndex(fr, pkt->FragmentIndex, (INT32)pkt->FragmentCount);
@@ -1461,6 +1555,11 @@ static VOID EvtTxQueueAdvance(
             fr->BeginIndex = NetRingAdvanceIndex(fr, donePkt->FragmentIndex, (INT32)donePkt->FragmentCount);
         }
         pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
+    }
+
+    if (txBatchPkts > 0u) {
+        WriteULong64NoFence(&tx->TxPackets, tx->TxPackets + txBatchPkts);
+        WriteULong64NoFence(&tx->TxBytes, tx->TxBytes + txBatchBytes);
     }
 
     if (submittedBds > 0u) {
@@ -2500,6 +2599,8 @@ static VOID EvtRxQueueAdvance(
     }
 
     // Case 2: Steady-state drain — zero-copy Multi-BD RX Scatter-Gather (1..A222_MAX_RX_BD_PER_PKT).
+    ULONG64 rxBatchPkts = 0u;
+    ULONG64 rxBatchBytes = 0u;
     while (rx->PostedCount > 0u &&
            pr->BeginIndex != pr->EndIndex &&
            fr->BeginIndex != fr->EndIndex) {
@@ -2749,6 +2850,8 @@ static VOID EvtRxQueueAdvance(
             fr->NextIndex = fr->BeginIndex;
             pr->BeginIndex = NetRingIncrementIndex(pr, pr->BeginIndex);
             pr->NextIndex = pr->BeginIndex;
+            rxBatchPkts++;
+            rxBatchBytes += pktLen;
         } else {
             // Invalid/filtered packet: return buffers straight to pool without consuming pr/fr.
             for (USHORT k = 0u; k < bdCount; k++) {
@@ -2758,6 +2861,11 @@ static VOID EvtRxQueueAdvance(
             }
             rx->DropUntilFe = foundFe ? FALSE : TRUE;
         }
+    }
+
+    if (rxBatchPkts > 0u) {
+        WriteULong64NoFence(&rx->RxPackets, rx->RxPackets + rxBatchPkts);
+        WriteULong64NoFence(&rx->RxBytes, rx->RxBytes + rxBatchBytes);
     }
 
     // Case 3: Steady-state refill — pop fresh buffers from pool & ring incremental RX_RING_HEAD_REG.
@@ -3068,4 +3176,34 @@ USHORT A222RxQueueGetTqpId(
 ) {
     A222_RX_QUEUE *rx = A222GetRxQueueContext(queue);
     return rx->TqpId;
+}
+
+_Use_decl_annotations_
+VOID A222TxQueueGetDimStats(
+    const A222_TX_QUEUE *txQueue,
+    ULONG64 *outPackets,
+    ULONG64 *outBytes
+) {
+    if (txQueue != NULL) {
+        *outPackets = ReadULong64NoFence(&txQueue->TxPackets);
+        *outBytes = ReadULong64NoFence(&txQueue->TxBytes);
+    } else {
+        *outPackets = 0ULL;
+        *outBytes = 0ULL;
+    }
+}
+
+_Use_decl_annotations_
+VOID A222RxQueueGetDimStats(
+    const A222_RX_QUEUE *rxQueue,
+    ULONG64 *outPackets,
+    ULONG64 *outBytes
+) {
+    if (rxQueue != NULL) {
+        *outPackets = ReadULong64NoFence(&rxQueue->RxPackets);
+        *outBytes = ReadULong64NoFence(&rxQueue->RxBytes);
+    } else {
+        *outPackets = 0ULL;
+        *outBytes = 0ULL;
+    }
 }

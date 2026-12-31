@@ -22,6 +22,14 @@ DEFINE_GUID(
 #define A222_DIAG_MEDIA_COPPER    2u
 #define A222_DIAG_MEDIA_BACKPLANE 3u
 
+#define A222_DIAG_ITR_OFF      0u
+#define A222_DIAG_ITR_MINIMAL  1u
+#define A222_DIAG_ITR_LOW      2u
+#define A222_DIAG_ITR_MEDIUM   3u
+#define A222_DIAG_ITR_HIGH     4u
+#define A222_DIAG_ITR_EXTREME  5u
+#define A222_DIAG_ITR_ADAPTIVE 6u
+
 #define FILE_DEVICE_A222_DIAG 0x8022u
 
 #define IOCTL_A222_GET_INFO \
@@ -70,7 +78,10 @@ typedef struct _A222_DIAG_INFO {
     UINT8  SfpAutoneg;
     UINT8  SfpAutonegAbility;
     UINT8  SfpLaneNum;
-    UINT8  Reserved[3];
+    UINT8  DimEnabled;
+    UINT16 RxGlReg;
+    UINT16 TxGlReg;
+    UINT8  Reserved[2];
 } A222_DIAG_INFO;
 
 typedef struct _A222_DIAG_HW_STATS {

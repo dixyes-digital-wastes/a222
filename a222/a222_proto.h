@@ -1912,6 +1912,9 @@ static inline void A222RxGroDecode(
 #define A222_ITR_MEDIUM  3u /* 100 us (10K ints/s) -> rev2 reg 0x32 */
 #define A222_ITR_HIGH    4u /* 124 us (~8K ints/s) -> rev2 reg 0x3E */
 #define A222_ITR_EXTREME 5u /* 250 us (4K ints/s) -> rev2 reg 0x7D */
+#ifndef A222_ITR_ADAPTIVE
+#define A222_ITR_ADAPTIVE 6u /* Adaptive (DIM, starts at 20 us -> rev2 reg 0x0A) */
+#endif
 
 #define A222_MAC_STATS_MAX_V1    87u
 #define A222_MAC_STATS_MAX_V2    105u
@@ -1980,9 +1983,10 @@ static inline uint32_t A222IntGlRegValV2(
     case A222_ITR_MINIMAL: return 0x0Au; /* 20 us */
     case A222_ITR_LOW:     return 0x19u; /* 50 us */
     case A222_ITR_MEDIUM:  return 0x32u; /* 100 us */
-    case A222_ITR_HIGH:    return 0x3Eu; /* 124 us */
-    case A222_ITR_EXTREME: return 0x7Du; /* 250 us */
-    default:               return 0x0Au;
+    case A222_ITR_HIGH:     return 0x3Eu; /* 124 us */
+    case A222_ITR_EXTREME:  return 0x7Du; /* 250 us */
+    case A222_ITR_ADAPTIVE: return 0x0Au; /* 20 us initial for DIM */
+    default:                return 0x0Au;
     }
 }
 

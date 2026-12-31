@@ -51,6 +51,9 @@
     <ClInclude Include="device.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="dim.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="driver.h">
       <Filter>Header Files</Filter>
     </ClInclude>

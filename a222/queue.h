@@ -25,3 +25,15 @@ VOID A222ReapRetiredRxPools(
 VOID A222TxQueueNotify(_In_opt_ A222_TX_QUEUE *txQueue);
 VOID A222RxQueueNotify(_In_opt_ A222_RX_QUEUE *rxQueue);
 USHORT A222RxQueueGetTqpId(_In_ NETPACKETQUEUE queue);
+
+VOID A222TxQueueGetDimStats(
+    _In_opt_ const A222_TX_QUEUE *txQueue,
+    _Out_ ULONG64 *outPackets,
+    _Out_ ULONG64 *outBytes
+);
+
+VOID A222RxQueueGetDimStats(
+    _In_opt_ const A222_RX_QUEUE *rxQueue,
+    _Out_ ULONG64 *outPackets,
+    _Out_ ULONG64 *outBytes
+);

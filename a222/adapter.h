@@ -2,6 +2,7 @@
 
 #include "a222_magics.h"
 #include "command.h"
+#include "dim.h"
 #include "pll_client.h"
 #include "ring.h"
 
@@ -128,6 +129,12 @@ typedef struct _A222_ADAPTER
     BOOLEAN HardwareInitialized;
     BOOLEAN InD0;
     BOOLEAN Suspended;
+
+    // Dynamic Interrupt Moderation (DIM) state (when IntModerationEnabled && ITR == ADAPTIVE)
+    BOOLEAN DimEnabled;
+    A222DimState RxDim[A222_MAX_QUEUES];
+    A222DimState TxDim[A222_MAX_QUEUES];
+    ULONG64 DataVectorEvents[A222_MAX_QUEUES];
 
     // INF tuning parameters (read before PF init, preserved across D3->D0 resume)
     BOOLEAN RegistryConfigRead;
