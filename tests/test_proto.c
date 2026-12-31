@@ -1606,8 +1606,30 @@ static void TestSpecialOpcodeAndMacStatsUnpack(void) {
 
     ASSERT_TRUE(A222CsqIsSpecialOpcode(0x0034u));
     ASSERT_TRUE(A222CsqIsSpecialOpcode(0x0032u));
+    ASSERT_TRUE(A222CsqIsSpecialOpcode(0x1511u));
+    ASSERT_TRUE(A222CsqIsSpecialOpcode(0x1512u));
+    ASSERT_TRUE(A222CsqIsSpecialOpcode(0x1514u));
+    ASSERT_TRUE(A222CsqIsSpecialOpcode(0x1515u));
+    ASSERT_TRUE(A222CsqIsSpecialOpcode(0x1517u));
+    ASSERT_FALSE(A222CsqIsSpecialOpcode(0x1510u));
+    ASSERT_FALSE(A222CsqIsSpecialOpcode(0x1513u));
     ASSERT_FALSE(A222CsqIsSpecialOpcode(0x7100u));
     ASSERT_EQ(A222CsqCheckRetval(descs, 22u, A222_FALSE, &errIdx), 0u);
+
+    /* Bulk RAS/MSI-X special opcodes must ignore raw payload bytes in desc[1..N-1] */
+    {
+        A222ProtoCmdDesc rasDescs[10];
+        memset(rasDescs, 0xFF, sizeof(rasDescs));
+        rasDescs[0].opcode = 0x1511u;
+        rasDescs[0].flags = 0x0019u;
+        rasDescs[0].ret = 0u;
+        ASSERT_EQ(A222CsqCheckRetval(rasDescs, 10u, A222_FALSE, &errIdx), 0u);
+
+        rasDescs[0].opcode = 0x1514u;
+        rasDescs[0].ret = 2u;
+        ASSERT_EQ(A222CsqCheckRetval(rasDescs, 10u, A222_FALSE, &errIdx), 2u);
+        ASSERT_EQ(errIdx, 0u);
+    }
 
     /* Non-zero desc[0].ret must still be reported as an error */
     descs[0].ret = 2u;

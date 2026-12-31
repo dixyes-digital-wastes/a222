@@ -2712,6 +2712,9 @@ NTSTATUS A222InitHardwarePf(
         A222InitCopperPhy(adapter);
     }
 
+    // Step 11: Enable RAS & MSI-X hardware error reporting (best-effort)
+    (VOID)A222RasEnableHwErrors(adapter, &adapter->Ras);
+
     A222LogInfo(
         "PF init complete: MAC=%02x:%02x:%02x:%02x:%02x:%02x Speed=%lu Mbps SfpQuery=%u CopperPhy=%u\n",
         adapter->CurrentAddress.Address[0],
@@ -3715,39 +3718,9 @@ static VOID A222SetSwResetReady(
     (VOID)A222ReadReg(adapter, A222_CSQ_DEPTH_REG);
 }
 
-_Use_decl_annotations_
-static VOID EvtResetRecoveryWorkItem(
-    WDFWORKITEM workItem
+static VOID A222QuiesceAllTqpsForReset(
+    _In_ A222_ADAPTER *adapter
 ) {
-    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
-    if (device == NULL) {
-        return;
-    }
-
-    A222_DEVICE *devCtx = A222GetDeviceContext(device);
-    if (devCtx == NULL || devCtx->Adapter == NULL) {
-        return;
-    }
-
-    A222_ADAPTER *adapter = devCtx->Adapter;
-    ULONG resetBits = (ULONG)InterlockedExchange(&adapter->PendingResetBits, 0);
-    if (resetBits == 0u || adapter->ConfRegBase == NULL) {
-        InterlockedExchange(&adapter->ResetInProgress, 0);
-        return;
-    }
-
-    ULONG resetType = A222MiscResetClassify(resetBits);
-    A222LogError(
-        "Async HW reset detected (intSts=0x%08lx type=%lu); executing handshake and device restart\n",
-        resetBits,
-        resetType
-    );
-
-    // Block CSQ immediately (also set in ISR), quiesce all interrupts & TX/RX DMA
-    // rings before advertising SW_RST_RDY to IMP firmware, and report link down.
-    SetCommandQueueDisabled(adapter, TRUE);
-    A222DisableAllVectors(adapter);
-
     if (adapter->TQPs != NULL && adapter->ConfRegBase != NULL) {
         for (USHORT q = 0u; q < adapter->TQPNum && q < A222_TQP_MAX_SIZE_DEV_V2; q++) {
             A222TQP *tqp = &adapter->TQPs[q];
@@ -3767,9 +3740,11 @@ static VOID EvtResetRecoveryWorkItem(
             KeReleaseSpinLock(&tqp->Lock, oldIrql);
         }
     }
-    KeFlushQueuedDpcs();
+}
 
-    A222StopLinkMonitor(adapter);
+static VOID A222ReportLinkDownForReset(
+    _In_ A222_ADAPTER *adapter
+) {
     if (adapter->NetAdapter != NULL) {
         NET_ADAPTER_LINK_STATE linkState;
         NET_ADAPTER_LINK_STATE_INIT(
@@ -3782,6 +3757,201 @@ static VOID EvtResetRecoveryWorkItem(
         );
         NetAdapterSetLinkState(adapter->NetAdapter, &linkState);
     }
+}
+
+_Use_decl_annotations_
+static VOID EvtResetRecoveryWorkItem(
+    WDFWORKITEM workItem
+) {
+    WDFDEVICE device = (WDFDEVICE)WdfWorkItemGetParentObject(workItem);
+    if (device == NULL) {
+        return;
+    }
+
+    A222_DEVICE *devCtx = A222GetDeviceContext(device);
+    if (devCtx == NULL || devCtx->Adapter == NULL) {
+        return;
+    }
+
+    A222_ADAPTER *adapter = devCtx->Adapter;
+    ULONG resetBits = (ULONG)InterlockedExchange(&adapter->PendingResetBits, 0);
+    ULONG miscErrBits = (ULONG)InterlockedExchange(&adapter->PendingMiscErrBits, 0);
+    ULONG rasErrBits = (ULONG)InterlockedExchange(&adapter->PendingRasErrBits, 0);
+
+    if (adapter->ConfRegBase == NULL ||
+        (resetBits == 0u && miscErrBits == 0u && rasErrBits == 0u)) {
+        InterlockedExchange(&adapter->ResetInProgress, 0);
+        if (adapter->ConfRegBase != NULL &&
+            InterlockedCompareExchange(&adapter->MiscVectorEnabled, 0, 0) != 0) {
+            if (InterlockedCompareExchange(&adapter->PendingResetBits, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->PendingMiscErrBits, 0, 0) != 0 ||
+                InterlockedCompareExchange(&adapter->PendingRasErrBits, 0, 0) != 0) {
+                A222ScheduleResetRecovery(adapter);
+            } else {
+                A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
+            }
+        }
+        return;
+    }
+
+    if (resetBits == 0u && (miscErrBits != 0u || rasErrBits != 0u)) {
+        UCHAR rasResetLevel = (UCHAR)A222_RAS_RESET_NONE;
+        BOOLEAN canHandle = FALSE;
+        NTSTATUS rasStatus = STATUS_SUCCESS;
+
+        KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+        if (adapter->HardwareInitialized &&
+            !adapter->Suspended &&
+            adapter->InD0 &&
+            adapter->Ras.Enabled) {
+            canHandle = TRUE;
+            rasStatus = A222RasHandleInterrupt(
+                adapter,
+                &adapter->Ras,
+                miscErrBits,
+                rasErrBits,
+                &rasResetLevel
+            );
+            if (!NT_SUCCESS(rasStatus)) {
+                A222LogError(
+                    "A222RasHandleInterrupt(misc=0x%08lx ras=0x%08lx) failed: 0x%08lx\n",
+                    miscErrBits,
+                    rasErrBits,
+                    rasStatus
+                );
+            }
+        }
+
+        if (canHandle && rasResetLevel == (UCHAR)A222_RAS_RESET_FUNC) {
+            A222LogError(
+                "Fatal PF RAS/MSIX error (misc=0x%08lx ras=0x%08lx); quiescing DMA and triggering PF function reset\n",
+                miscErrBits,
+                rasErrBits
+            );
+            adapter->HardwareInitialized = FALSE;
+            adapter->InD0 = FALSE;
+            adapter->LinkUp = FALSE;
+            adapter->PhyLinkUp = FALSE;
+            A222DisableAllVectors(adapter);
+            A222QuiesceAllTqpsForReset(adapter);
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+            KeFlushQueuedDpcs();
+            A222StopLinkMonitor(adapter);
+            A222ReportLinkDownForReset(adapter);
+
+            KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+            NTSTATUS rstStatus = TriggerPfFuncResetSync(adapter);
+            if (!NT_SUCCESS(rstStatus)) {
+                A222LogError("RAS TriggerPfFuncResetSync failed: 0x%08lx\n", rstStatus);
+            }
+            SetCommandQueueDisabled(adapter, TRUE);
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+            InterlockedExchange(&adapter->ResetInProgress, 0);
+            WdfDeviceSetFailed(adapter->WdfDevice, WdfDeviceFailedAttemptRestart);
+            return;
+        }
+
+        if (canHandle && rasResetLevel == (UCHAR)A222_RAS_RESET_GLOBAL) {
+            A222LogError(
+                "Fatal Global RAS/MSIX error (misc=0x%08lx ras=0x%08lx); quiescing DMA and triggering global reset handshake\n",
+                miscErrBits,
+                rasErrBits
+            );
+            adapter->HardwareInitialized = FALSE;
+            adapter->InD0 = FALSE;
+            adapter->LinkUp = FALSE;
+            adapter->PhyLinkUp = FALSE;
+            A222DisableAllVectors(adapter);
+            A222QuiesceAllTqpsForReset(adapter);
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+            KeFlushQueuedDpcs();
+            A222StopLinkMonitor(adapter);
+            A222ReportLinkDownForReset(adapter);
+
+            KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+            SetCommandQueueDisabled(adapter, TRUE);
+            (VOID)A222RasTriggerGlobalReset(adapter);
+
+            LARGE_INTEGER syncDelay;
+            syncDelay.QuadPart = -1000000LL; // 100ms
+            KeDelayExecutionThread(KernelMode, FALSE, &syncDelay);
+            A222SetSwResetReady(adapter, TRUE);
+
+            if (A222WaitHwResetDone(adapter, 10000u)) {
+                if (NT_SUCCESS(ReinitCommandQueue(adapter))) {
+                    (VOID)SendPfResetDoneSync(adapter);
+                }
+            }
+            A222SetSwResetReady(adapter, FALSE);
+            SetCommandQueueDisabled(adapter, TRUE);
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+            InterlockedExchange(&adapter->ResetInProgress, 0);
+            WdfDeviceSetFailed(adapter->WdfDevice, WdfDeviceFailedAttemptRestart);
+            return;
+        }
+
+        if (canHandle) {
+            ULONG postMiscErr = A222ReadReg(adapter, A222_MISC_VECTOR_INT_STS) &
+                                A222_VECTOR0_MSIX_ERR_MASK;
+            ULONG postRasErr = A222ReadReg(adapter, A222_RAS_PF_OTHER_INT_STS_REG) &
+                               A222_RAS_ERR_MASK;
+            if (NT_SUCCESS(rasStatus) && postMiscErr == 0u && postRasErr == 0u) {
+                adapter->RasStickyRetryCount = 0u;
+            } else {
+                adapter->RasStickyRetryCount++;
+                A222LogError(
+                    "RAS/MSIX error remained uncleared (retry=%lu/3 status=0x%08lx postMisc=0x%08lx postRas=0x%08lx)\n",
+                    adapter->RasStickyRetryCount,
+                    rasStatus,
+                    postMiscErr,
+                    postRasErr
+                );
+                if (adapter->RasStickyRetryCount >= 3u) {
+                    A222LogError(
+                        "Disabling RAS/MSIX HW error interrupts after %lu sticky retries to break Misc vector 0 storm\n",
+                        adapter->RasStickyRetryCount
+                    );
+                    (VOID)A222RasDisableHwErrors(adapter, &adapter->Ras);
+                    InterlockedExchange(&adapter->PendingMiscErrBits, 0);
+                    InterlockedExchange(&adapter->PendingRasErrBits, 0);
+                }
+            }
+        }
+
+        KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+        InterlockedExchange(&adapter->ResetInProgress, 0);
+        if (InterlockedCompareExchange(&adapter->PendingResetBits, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->PendingMiscErrBits, 0, 0) != 0 ||
+            InterlockedCompareExchange(&adapter->PendingRasErrBits, 0, 0) != 0) {
+            A222ScheduleResetRecovery(adapter);
+        } else if (adapter->ConfRegBase != NULL &&
+                   InterlockedCompareExchange(&adapter->MiscVectorEnabled, 0, 0) != 0) {
+            A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 1u);
+        }
+        return;
+    }
+
+    ULONG resetType = A222MiscResetClassify(resetBits);
+    A222LogError(
+        "Async HW reset detected (intSts=0x%08lx type=%lu); executing handshake and device restart\n",
+        resetBits,
+        resetType
+    );
+
+    // Block CSQ immediately (also set in ISR), quiesce all interrupts & TX/RX DMA
+    // rings before advertising SW_RST_RDY to IMP firmware, and report link down.
+    SetCommandQueueDisabled(adapter, TRUE);
+    A222DisableAllVectors(adapter);
+    A222QuiesceAllTqpsForReset(adapter);
+    KeFlushQueuedDpcs();
+
+    A222StopLinkMonitor(adapter);
+    A222ReportLinkDownForReset(adapter);
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
     adapter->HardwareInitialized = FALSE;
@@ -3903,6 +4073,10 @@ NTSTATUS A222SuspendHardware(
     if (adapter->ResetWorkItem != NULL) {
         WdfWorkItemFlush(adapter->ResetWorkItem);
     }
+    // Re-mask vectors and flush DPCs after workitem drain so a preempted
+    // workitem can never leave 0x20400 = 1 during D3.
+    A222DisableAllVectors(adapter);
+    KeFlushQueuedDpcs();
     A222StopLinkMonitor(adapter);
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
@@ -3913,6 +4087,7 @@ NTSTATUS A222SuspendHardware(
 
     if (adapter->CSQ.queue != NULL &&
         InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
+        (VOID)A222RasDisableHwErrors(adapter, &adapter->Ras);
         if (adapter->SupportCopperPhy) {
             A222StopCopperPhy(adapter);
         }
@@ -4017,6 +4192,7 @@ NTSTATUS A222ResumeHardware(
         status = STATUS_INVALID_DEVICE_STATE;
         goto out;
     }
+    adapter->IsMainPf = ((funcStatus.PFState & A222_PF_STATE_MAIN) != 0u) ? TRUE : FALSE;
 
     // Full PF HW rebuild (uses adapter->MtuSize, programs TSO 0x0C01, MAC, buffers, VLAN, TM, PHY).
     adapter->LastConfiguredFwSpeed = 0xFFu;

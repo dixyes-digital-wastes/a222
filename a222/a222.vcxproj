@@ -32,6 +32,7 @@
     <ClCompile Include="pll_client.c" />
     <ClCompile Include="power.c" />
     <ClCompile Include="queue.c" />
+    <ClCompile Include="ras.c" />
     <ClCompile Include="ring.c" />
   </ItemGroup>
   <ItemGroup>
@@ -53,6 +54,8 @@
     <ClInclude Include="power.h" />
     <ClInclude Include="precomp.h" />
     <ClInclude Include="queue.h" />
+    <ClInclude Include="ras.h" />
+    <ClInclude Include="ras_decode.h" />
     <ClInclude Include="ring.h" />
     <ClInclude Include="trace.h" />
   </ItemGroup>

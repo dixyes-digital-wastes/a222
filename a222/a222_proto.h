@@ -201,10 +201,14 @@ static inline A222Bool A222CsqCopyOut(
 }
 
 static inline A222Bool A222CsqIsSpecialOpcode(uint16_t opcode) {
-    /* Bulk statistics opcodes pack raw payload across desc[1..N-1] with no
-     * 8-byte header; firmware writes completion status only in desc[0].ret. */
+    /* Bulk statistics and RAS/MSI-X status opcodes pack raw payload across
+     * desc[1..N-1] with no 8-byte header; firmware writes completion status
+     * only in desc[0].ret. */
     return (opcode == 0x0030u || opcode == 0x0031u ||
-            opcode == 0x0032u || opcode == 0x0034u)
+            opcode == 0x0032u || opcode == 0x0034u ||
+            opcode == 0x1511u || opcode == 0x1512u ||
+            opcode == 0x1514u || opcode == 0x1515u ||
+            opcode == 0x1517u)
                ? A222_TRUE
                : A222_FALSE;
 }

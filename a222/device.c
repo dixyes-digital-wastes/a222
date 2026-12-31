@@ -414,6 +414,7 @@ static NTSTATUS InitializeHardware(
             goto out;
         }
         adapter->MACId = functionStatus.MACId & 0xf; // TODO: macro
+        adapter->IsMainPf = ((functionStatus.PFState & A222_PF_STATE_MAIN) != 0u) ? TRUE : FALSE;
     }
 
     {
@@ -729,6 +730,10 @@ static NTSTATUS ReleaseHardware(
     A222DisableAllVectors(adapter);
     KeFlushQueuedDpcs();
     A222DeleteResetWorkItem(adapter);
+    // Re-mask vectors and flush DPCs after deleting the reset workitem so a
+    // preempted workitem can never leave 0x20400 = 1 before MmUnmapIoSpace.
+    A222DisableAllVectors(adapter);
+    KeFlushQueuedDpcs();
     A222StopLinkMonitor(adapter);
 
     KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
@@ -737,6 +742,7 @@ static NTSTATUS ReleaseHardware(
 
     if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
         if (!adapter->Suspended && InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
+            (VOID)A222RasDisableHwErrors(adapter, &adapter->Ras);
             (VOID)A222SetMacMode(adapter, FALSE);
             A222DropMacSpeedForTeardownLocked(adapter);
         }
@@ -780,7 +786,11 @@ static NTSTATUS ReleaseHardware(
     }
 
     InterlockedExchange(&adapter->PendingResetBits, 0);
+    InterlockedExchange(&adapter->PendingMiscErrBits, 0);
+    InterlockedExchange(&adapter->PendingRasErrBits, 0);
     InterlockedExchange(&adapter->ResetInProgress, 0);
+    adapter->IsMainPf = FALSE;
+    adapter->RasStickyRetryCount = 0u;
     adapter->DimEnabled = FALSE;
     for (ULONG q = 0u; q < A222_MAX_QUEUES; q++) {
         A222DimInit(&adapter->RxDim[q], 0u);

@@ -6,6 +6,8 @@ PLL_BIN = $(BUILD_DIR)\test_pll.exe
 PLL_OBJ = $(BUILD_DIR)\test_pll.obj
 DIM_BIN = $(BUILD_DIR)\test_dim.exe
 DIM_OBJ = $(BUILD_DIR)\test_dim.obj
+RAS_BIN = $(BUILD_DIR)\test_ras.exe
+RAS_OBJ = $(BUILD_DIR)\test_ras.obj
 
 CFLAGS = /nologo /std:c11 /W4 /WX /utf-8
 
@@ -23,10 +25,15 @@ $(DIM_BIN): test_dim.c test_framework.h ..\a222\dim.h ..\a222\a222_proto.h ..\in
 	@if not exist $(BUILD_DIR) mkdir $(BUILD_DIR)
 	$(CC) $(CFLAGS) /I..\a222 /I..\include /Fo$(DIM_OBJ) /Fe$(DIM_BIN) test_dim.c
 
-test: $(PROTO_BIN) $(PLL_BIN) $(DIM_BIN)
+$(RAS_BIN): test_ras.c test_framework.h ..\a222\ras_decode.h ..\a222\a222_proto.h ..\include\a222_sfp.h
+	@if not exist $(BUILD_DIR) mkdir $(BUILD_DIR)
+	$(CC) $(CFLAGS) /I..\a222 /I..\include /Fo$(RAS_OBJ) /Fe$(RAS_BIN) test_ras.c
+
+test: $(PROTO_BIN) $(PLL_BIN) $(DIM_BIN) $(RAS_BIN)
 	$(PROTO_BIN)
 	$(PLL_BIN)
 	$(DIM_BIN)
+	$(RAS_BIN)
 
 clean:
 	@if exist $(BUILD_DIR) rmdir /s /q $(BUILD_DIR)

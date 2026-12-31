@@ -78,6 +78,12 @@
     <ClInclude Include="queue.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="ras.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="ras_decode.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="ring.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -115,6 +121,9 @@
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="queue.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="ras.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="ring.c">

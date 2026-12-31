@@ -42,6 +42,7 @@ static BOOLEAN EvtMiscInterruptIsr(
     A222WriteReg(adapter, A222_MISC_VECTOR_REG_BASE, 0u);
 
     ULONG intSts = A222ReadReg(adapter, A222_MISC_VECTOR_INT_STS);
+    ULONG rasIntSts = A222ReadReg(adapter, A222_RAS_PF_OTHER_INT_STS_REG);
     ULONG cmdqSrc = A222ReadReg(adapter, A222_VECTOR0_CMDQ_SRC_REG);
 
     ULONG resetBits = intSts & A222_VECTOR0_ALL_RESET_BITS;
@@ -50,6 +51,16 @@ static BOOLEAN EvtMiscInterruptIsr(
         // performs the 5ms IMP delay, 0x20700 clear, and SW_RST_RDY handshake.
         SetCommandQueueDisabled(adapter, TRUE);
         InterlockedOr(&adapter->PendingResetBits, (LONG)resetBits);
+    }
+
+    ULONG msixErrBits = intSts & A222_VECTOR0_MSIX_ERR_MASK;
+    if (msixErrBits != 0u) {
+        InterlockedOr(&adapter->PendingMiscErrBits, (LONG)msixErrBits);
+    }
+
+    ULONG rasErrBits = rasIntSts & A222_RAS_ERR_MASK;
+    if (rasErrBits != 0u) {
+        InterlockedOr(&adapter->PendingRasErrBits, (LONG)rasErrBits);
     }
 
     ULONG ptpBit = intSts & A222_VECTOR0_PTP_INT_BIT;
@@ -82,8 +93,10 @@ static VOID EvtMiscInterruptDpc(
         return;
     }
 
-    if (InterlockedCompareExchange(&adapter->PendingResetBits, 0, 0) != 0) {
-        // Keep Misc vector 0 masked while async HW reset recovery runs.
+    if (InterlockedCompareExchange(&adapter->PendingResetBits, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->PendingMiscErrBits, 0, 0) != 0 ||
+        InterlockedCompareExchange(&adapter->PendingRasErrBits, 0, 0) != 0) {
+        // Keep Misc vector 0 masked while async HW reset / RAS recovery runs.
         A222ScheduleResetRecovery(adapter);
         return;
     }

@@ -11,9 +11,13 @@
 
 C_ASSERT(A222_DIAG_MAX_MAC_STATS == A222_MAC_STATS_MAX_NUM_V2);
 C_ASSERT(A222_DIAG_MAX_QUEUES == A222_MAX_QUEUES);
+C_ASSERT(A222_DIAG_RAS_LOG_CAPACITY == A222_RAS_LOG_CAPACITY);
+C_ASSERT(A222_DIAG_RAS_MODULE_SLOTS == A222_RAS_MODULE_SLOTS);
 C_ASSERT(sizeof(A222_DIAG_INFO) == 92);
 C_ASSERT(sizeof(A222_DIAG_HW_STATS) == 984);
 C_ASSERT(sizeof(A222_DIAG_SFP_EEPROM) == 672);
+C_ASSERT(sizeof(A222_DIAG_RAS_EVENT) == 32);
+C_ASSERT(sizeof(A222_DIAG_RAS_LOG) == 1232);
 
 #define A222_DIAG_STATS_MIN_REFRESH_100NS  2500000ULL  // 250 ms
 #define A222_DIAG_SFP_CACHE_TTL_100NS     10000000ULL  // 1000 ms
@@ -372,6 +376,66 @@ static NTSTATUS HandleGetSfpEeprom(
     return status;
 }
 
+static NTSTATUS HandleGetRasLog(
+    _In_ A222_ADAPTER *adapter,
+    _In_ WDFREQUEST request,
+    _In_ size_t outputBufferLength,
+    _Out_ size_t *bytesReturned
+) {
+    *bytesReturned = 0u;
+    if (outputBufferLength < sizeof(A222_DIAG_RAS_LOG)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    A222_DIAG_RAS_LOG *out = NULL;
+    NTSTATUS status = WdfRequestRetrieveOutputBuffer(
+        request,
+        sizeof(A222_DIAG_RAS_LOG),
+        (PVOID *)&out,
+        NULL
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlZeroMemory(out, sizeof(*out));
+
+    KIRQL oldIrql;
+    KeAcquireSpinLock(&adapter->Ras.Lock, &oldIrql);
+    out->Version = A222_DIAG_VERSION;
+    out->Size = sizeof(A222_DIAG_RAS_LOG);
+    out->Enabled = adapter->Ras.Enabled ? 1u : 0u;
+    out->MpfRasBdNum = adapter->Ras.MpfRasBdNum;
+    out->PfRasBdNum = adapter->Ras.PfRasBdNum;
+    out->MpfMsixBdNum = adapter->Ras.MpfMsixBdNum;
+    out->PfMsixBdNum = adapter->Ras.PfMsixBdNum;
+    out->TotalEvents = adapter->Ras.Log.TotalEvents;
+    out->NonFatalCount = adapter->Ras.Log.NonFatalCount;
+    out->FuncResetCount = adapter->Ras.Log.FuncResetCount;
+    out->GlobalResetCount = adapter->Ras.Log.GlobalResetCount;
+    RtlCopyMemory(out->ModuleCounts, adapter->Ras.Log.ModuleCounts, sizeof(out->ModuleCounts));
+    out->LastMpfRasMask = adapter->Ras.Log.LastMpfRasMask;
+    out->LastPfRasMask = adapter->Ras.Log.LastPfRasMask;
+    out->LastMsixMask = adapter->Ras.Log.LastMsixMask;
+    out->Head = adapter->Ras.Log.Head;
+    out->Count = adapter->Ras.Log.Count;
+    for (ULONG i = 0u; i < A222_DIAG_RAS_LOG_CAPACITY; i++) {
+        out->Events[i].Seq = adapter->Ras.Log.Events[i].Seq;
+        out->Events[i].Timestamp100ns = adapter->Ras.Log.Events[i].Timestamp100ns;
+        out->Events[i].Source = adapter->Ras.Log.Events[i].Source;
+        out->Events[i].Module = adapter->Ras.Log.Events[i].Module;
+        out->Events[i].ResetLevel = adapter->Ras.Log.Events[i].ResetLevel;
+        out->Events[i].Reserved = 0u;
+        out->Events[i].RegIndex = adapter->Ras.Log.Events[i].RegIndex;
+        out->Events[i].RawMask = adapter->Ras.Log.Events[i].RawMask;
+        out->Events[i].BitMask = adapter->Ras.Log.Events[i].BitMask;
+    }
+    KeReleaseSpinLock(&adapter->Ras.Lock, oldIrql);
+
+    *bytesReturned = sizeof(A222_DIAG_RAS_LOG);
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 static VOID EvtDiagIoDeviceControl(
     WDFQUEUE queue,
@@ -408,6 +472,9 @@ static VOID EvtDiagIoDeviceControl(
         break;
     case IOCTL_A222_GET_SFP_EEPROM:
         status = HandleGetSfpEeprom(adapter, request, outputBufferLength, &bytesReturned);
+        break;
+    case IOCTL_A222_GET_RAS_LOG:
+        status = HandleGetRasLog(adapter, request, outputBufferLength, &bytesReturned);
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;

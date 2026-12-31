@@ -4,6 +4,7 @@
 #include "command.h"
 #include "dim.h"
 #include "pll_client.h"
+#include "ras.h"
 #include "ring.h"
 
 typedef struct _A222Capability
@@ -49,6 +50,7 @@ typedef struct _A222_ADAPTER
     USHORT MSICount;
     USHORT TQPNum;
     BYTE MACId;
+    BOOLEAN IsMainPf;
     BOOLEAN DcbSupported;
     BOOLEAN SupportSfpQuery;
     BOOLEAN SupportFecConfig;
@@ -125,6 +127,8 @@ typedef struct _A222_ADAPTER
 
     // Power & reset recovery state
     volatile LONG PendingResetBits;
+    volatile LONG PendingMiscErrBits;
+    volatile LONG PendingRasErrBits;
     volatile LONG ResetInProgress;
     BOOLEAN HardwareInitialized;
     BOOLEAN InD0;
@@ -135,6 +139,10 @@ typedef struct _A222_ADAPTER
     A222DimState RxDim[A222_MAX_QUEUES];
     A222DimState TxDim[A222_MAX_QUEUES];
     ULONG64 DataVectorEvents[A222_MAX_QUEUES];
+
+    // RAS & MSI-X hardware error state
+    A222_RAS_STATE Ras;
+    ULONG RasStickyRetryCount;
 
     // INF tuning parameters (read before PF init, preserved across D3->D0 resume)
     BOOLEAN RegistryConfigRead;

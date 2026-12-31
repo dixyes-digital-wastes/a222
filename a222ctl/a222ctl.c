@@ -201,6 +201,69 @@ static const char *GetItrName(UINT8 itr) {
     }
 }
 
+static const char *GetRasModuleName(UINT8 mod) {
+    static const char *const kNames[A222_DIAG_RAS_MOD_COUNT] = {
+        "COMMON", "IGU_EGU", "PPP", "PPU", "SSU",
+        "TM_SCH", "TM_QCN", "MAC", "NCSI", "ROCEE"
+    };
+    return (mod < A222_DIAG_RAS_MOD_COUNT) ? kNames[mod] : "UNKNOWN";
+}
+
+static const char *GetRasSourceName(UINT8 src) {
+    switch (src) {
+    case A222_DIAG_RAS_SRC_MPF_RAS:   return "MPF_RAS";
+    case A222_DIAG_RAS_SRC_PF_RAS:    return "PF_RAS";
+    case A222_DIAG_RAS_SRC_MPF_MSIX:  return "MPF_MSIX";
+    case A222_DIAG_RAS_SRC_PF_MSIX:   return "PF_MSIX";
+    case A222_DIAG_RAS_SRC_MAC_TNL:   return "MAC_TNL";
+    case A222_DIAG_RAS_SRC_ROCEE_RAS: return "ROCEE_RAS";
+    default:                          return "UNKNOWN";
+    }
+}
+
+static const char *GetRasResetLevelName(UINT8 level) {
+    switch (level) {
+    case A222_DIAG_RAS_RESET_NONE:   return "NONE";
+    case A222_DIAG_RAS_RESET_FUNC:   return "FUNC_RESET";
+    case A222_DIAG_RAS_RESET_GLOBAL: return "GLOBAL_RESET";
+    default:                         return "UNKNOWN";
+    }
+}
+
+static const char *GetRasRegName(UINT32 regIndex) {
+    static const char *const kRegs[] = {
+        "UNKNOWN_REG",
+        "IMP_TCM_ECC_INT_STS",
+        "CMDQ_MEM_ECC_INT_STS",
+        "IMP_RD_POISON_INT_STS",
+        "TQP_INT_ECC_INT_STS",
+        "MSIX_ECC_INT_STS",
+        "SSU_ECC_MULTI_BIT_INT_0",
+        "SSU_ECC_MULTI_BIT_INT_1",
+        "SSU_COMMON_ERR_INT",
+        "IGU_INT_STS",
+        "PPP_MPF_ABNORMAL_INT_ST1",
+        "PPP_MPF_ABNORMAL_INT_ST3",
+        "PPU_MPF_ABNORMAL_INT_ST1",
+        "PPU_MPF_ABNORMAL_INT_ST2",
+        "PPU_MPF_ABNORMAL_INT_ST3",
+        "TM_SCH_RINT",
+        "QCN_FIFO_RINT",
+        "QCN_ECC_RINT",
+        "NCSI_ECC_INT_RPT",
+        "SSU_PORT_BASED_ERR_INT",
+        "SSU_FIFO_OVERFLOW_INT",
+        "SSU_ETS_TCG_INT",
+        "IGU_EGU_TNL_INT_STS",
+        "PPU_PF_ABNORMAL_INT_ST0",
+        "MAC_AFIFO_TNL_INT_R",
+        "PPP_PF_ABNORMAL_INT_ST0",
+        "MAC_TNL_INT_STS",
+        "ROCEE_RAS_INT_STS"
+    };
+    return (regIndex < (UINT32)(sizeof(kRegs) / sizeof(kRegs[0]))) ? kRegs[regIndex] : "UNKNOWN_REG";
+}
+
 static const char *GetMediaName(UINT8 media) {
     switch (media) {
     case A222_DIAG_MEDIA_FIBER:     return "FIBER";
@@ -423,6 +486,79 @@ static int CmdSfp(const char *path, int idx, int showRaw) {
             }
             printf("\n");
         }
+    }
+    return 0;
+}
+
+static int CmdRas(const char *path, int idx) {
+    HANDLE handle = OpenDevicePath(path, GENERIC_READ);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+
+    A222_DIAG_RAS_LOG ras;
+    memset(&ras, 0, sizeof(ras));
+    DWORD bytes = 0u;
+    BOOL ok = DeviceIoControl(handle, IOCTL_A222_GET_RAS_LOG, NULL, 0u, &ras, (DWORD)sizeof(ras), &bytes, NULL);
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (!ok || bytes < sizeof(ras)) {
+        fprintf(stderr, "[%d] IOCTL_A222_GET_RAS_LOG failed (err=%lu)\n", idx, err);
+        return 1;
+    }
+    if (ras.Version != A222_DIAG_VERSION || ras.Size != sizeof(ras)) {
+        fprintf(stderr, "[%d] IOCTL_A222_GET_RAS_LOG ABI mismatch (ver=%u size=%u)\n",
+            idx, ras.Version, ras.Size);
+        return 1;
+    }
+
+    printf("[%d] RAS / MSI-X Hardware Error Log:\n", idx);
+    printf("    Enabled    : %s  (RAS BD: MPF=%u PF=%u | MSI-X BD: MPF=%u PF=%u)\n",
+        ras.Enabled ? "yes" : "no",
+        ras.MpfRasBdNum, ras.PfRasBdNum, ras.MpfMsixBdNum, ras.PfMsixBdNum);
+    printf("    Totals     : total=%llu  nonFatal=%llu  funcReset=%llu  globalReset=%llu\n",
+        (unsigned long long)ras.TotalEvents,
+        (unsigned long long)ras.NonFatalCount,
+        (unsigned long long)ras.FuncResetCount,
+        (unsigned long long)ras.GlobalResetCount);
+    printf("    LastMasks  : MPF_RAS=0x%08X  PF_RAS=0x%08X  MSIX=0x%08X\n",
+        ras.LastMpfRasMask, ras.LastPfRasMask, ras.LastMsixMask);
+
+    int anyMod = 0;
+    for (UINT8 m = 0u; m < A222_DIAG_RAS_MOD_COUNT; m++) {
+        if (ras.ModuleCounts[m] != 0ULL) {
+            if (!anyMod) {
+                printf("    ByModule   :");
+                anyMod = 1;
+            }
+            printf(" %s=%llu", GetRasModuleName(m), (unsigned long long)ras.ModuleCounts[m]);
+        }
+    }
+    if (anyMod) {
+        printf("\n");
+    }
+
+    UINT32 count = (ras.Count > A222_DIAG_RAS_LOG_CAPACITY) ? A222_DIAG_RAS_LOG_CAPACITY : ras.Count;
+    if (count == 0u) {
+        printf("    Events     : (none)\n");
+        return 0;
+    }
+
+    printf("    Recent Events (%u):\n", count);
+    UINT32 oldestIdx = ((ras.Head % A222_DIAG_RAS_LOG_CAPACITY) + A222_DIAG_RAS_LOG_CAPACITY - count) %
+                       A222_DIAG_RAS_LOG_CAPACITY;
+    for (UINT32 i = 0u; i < count; i++) {
+        const A222_DIAG_RAS_EVENT *evt = &ras.Events[(oldestIdx + i) % A222_DIAG_RAS_LOG_CAPACITY];
+        printf("      #%llu t=%llu.%04llus %-9s %-7s %-24s raw=0x%08X bits=0x%08X [%s]\n",
+            (unsigned long long)evt->Seq,
+            (unsigned long long)(evt->Timestamp100ns / 10000000ULL),
+            (unsigned long long)((evt->Timestamp100ns % 10000000ULL) / 1000ULL),
+            GetRasSourceName(evt->Source),
+            GetRasModuleName(evt->Module),
+            GetRasRegName(evt->RegIndex),
+            evt->RawMask,
+            evt->BitMask,
+            GetRasResetLevelName(evt->ResetLevel));
     }
     return 0;
 }
@@ -959,6 +1095,7 @@ static void PrintUsage(void) {
     printf("  a222ctl info [idx]\n");
     printf("  a222ctl stats [idx] [--all]\n");
     printf("  a222ctl sfp [idx] [--raw]\n");
+    printf("  a222ctl ras [idx]\n");
     printf("  a222ctl pll\n");
     printf("  a222ctl pll hold\n");
     printf("  a222ctl pll install-root <path-to-a222pll.inf>\n");
@@ -997,7 +1134,8 @@ int main(int argc, char **argv) {
     enum {
         A222_CMD_INFO = 0,
         A222_CMD_STATS = 1,
-        A222_CMD_SFP = 2
+        A222_CMD_SFP = 2,
+        A222_CMD_RAS = 3
     } subcmd;
 
     if (strcmp(cmd, "info") == 0) {
@@ -1006,6 +1144,8 @@ int main(int argc, char **argv) {
         subcmd = A222_CMD_STATS;
     } else if (strcmp(cmd, "sfp") == 0) {
         subcmd = A222_CMD_SFP;
+    } else if (strcmp(cmd, "ras") == 0) {
+        subcmd = A222_CMD_RAS;
     } else {
         PrintUsage();
         return 1;
@@ -1052,8 +1192,10 @@ int main(int argc, char **argv) {
             rc |= CmdInfo(paths[i], i);
         } else if (subcmd == A222_CMD_STATS) {
             rc |= CmdStats(paths[i], i, flag);
-        } else {
+        } else if (subcmd == A222_CMD_SFP) {
             rc |= CmdSfp(paths[i], i, flag);
+        } else {
+            rc |= CmdRas(paths[i], i);
         }
     }
 

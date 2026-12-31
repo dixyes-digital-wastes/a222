@@ -30,6 +30,21 @@ DEFINE_GUID(
 #define A222_DIAG_ITR_EXTREME  5u
 #define A222_DIAG_ITR_ADAPTIVE 6u
 
+#define A222_DIAG_RAS_LOG_CAPACITY  32u
+#define A222_DIAG_RAS_MODULE_SLOTS  16u
+#define A222_DIAG_RAS_MOD_COUNT     10u
+
+#define A222_DIAG_RAS_RESET_NONE    0u
+#define A222_DIAG_RAS_RESET_FUNC    1u
+#define A222_DIAG_RAS_RESET_GLOBAL  2u
+
+#define A222_DIAG_RAS_SRC_MPF_RAS   1u
+#define A222_DIAG_RAS_SRC_PF_RAS    2u
+#define A222_DIAG_RAS_SRC_MPF_MSIX  3u
+#define A222_DIAG_RAS_SRC_PF_MSIX   4u
+#define A222_DIAG_RAS_SRC_MAC_TNL   5u
+#define A222_DIAG_RAS_SRC_ROCEE_RAS 6u
+
 #define FILE_DEVICE_A222_DIAG 0x8022u
 
 #define IOCTL_A222_GET_INFO \
@@ -40,6 +55,9 @@ DEFINE_GUID(
 
 #define IOCTL_A222_GET_SFP_EEPROM \
     CTL_CODE(FILE_DEVICE_A222_DIAG, 0x803, METHOD_BUFFERED, FILE_READ_ACCESS)
+
+#define IOCTL_A222_GET_RAS_LOG \
+    CTL_CODE(FILE_DEVICE_A222_DIAG, 0x804, METHOD_BUFFERED, FILE_READ_ACCESS)
 
 typedef struct _A222_DIAG_INFO {
     UINT32 Version;
@@ -111,3 +129,39 @@ typedef struct _A222_DIAG_SFP_EEPROM {
     UINT8  Reserved[3];
     UINT8  Eeprom[A222_DIAG_SFP_MAX_EEPROM];
 } A222_DIAG_SFP_EEPROM;
+
+typedef struct _A222_DIAG_RAS_EVENT {
+    UINT64 Seq;
+    UINT64 Timestamp100ns;
+    UINT8  Source;
+    UINT8  Module;
+    UINT8  ResetLevel;
+    UINT8  Reserved;
+    UINT32 RegIndex;
+    UINT32 RawMask;
+    UINT32 BitMask;
+} A222_DIAG_RAS_EVENT;
+
+typedef struct _A222_DIAG_RAS_LOG {
+    UINT32 Version;
+    UINT32 Size;
+    UINT8  Enabled;
+    UINT8  Reserved0[3];
+    UINT16 MpfRasBdNum;
+    UINT16 PfRasBdNum;
+    UINT16 MpfMsixBdNum;
+    UINT16 PfMsixBdNum;
+    UINT32 Reserved1;
+    UINT64 TotalEvents;
+    UINT64 NonFatalCount;
+    UINT64 FuncResetCount;
+    UINT64 GlobalResetCount;
+    UINT64 ModuleCounts[A222_DIAG_RAS_MODULE_SLOTS];
+    UINT32 LastMpfRasMask;
+    UINT32 LastPfRasMask;
+    UINT32 LastMsixMask;
+    UINT32 Head;
+    UINT32 Count;
+    UINT32 Reserved2;
+    A222_DIAG_RAS_EVENT Events[A222_DIAG_RAS_LOG_CAPACITY];
+} A222_DIAG_RAS_LOG;

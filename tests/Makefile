@@ -13,6 +13,8 @@ PLL_NATIVE_BIN := $(BUILD_DIR)/test_pll
 PLL_ARM64_BIN := $(BUILD_DIR)/test_pll_arm64
 DIM_NATIVE_BIN := $(BUILD_DIR)/test_dim
 DIM_ARM64_BIN := $(BUILD_DIR)/test_dim_arm64
+RAS_NATIVE_BIN := $(BUILD_DIR)/test_ras
+RAS_ARM64_BIN := $(BUILD_DIR)/test_ras_arm64
 
 .PHONY: all test test-arm64 clean
 
@@ -30,10 +32,14 @@ $(PLL_NATIVE_BIN): test_pll.c test_framework.h ../a222pll/a222pll_logic.h | $(BU
 $(DIM_NATIVE_BIN): test_dim.c test_framework.h ../a222/dim.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I../a222 -I../include -o $@ test_dim.c
 
-test: $(PROTO_NATIVE_BIN) $(PLL_NATIVE_BIN) $(DIM_NATIVE_BIN)
+$(RAS_NATIVE_BIN): test_ras.c test_framework.h ../a222/ras_decode.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -I../a222 -I../include -o $@ test_ras.c
+
+test: $(PROTO_NATIVE_BIN) $(PLL_NATIVE_BIN) $(DIM_NATIVE_BIN) $(RAS_NATIVE_BIN)
 	./$(PROTO_NATIVE_BIN)
 	./$(PLL_NATIVE_BIN)
 	./$(DIM_NATIVE_BIN)
+	./$(RAS_NATIVE_BIN)
 
 $(PROTO_ARM64_BIN): test_proto.c test_framework.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
 	$(ARM64_CC) $(CFLAGS) -I../a222 -I../include -static -o $@ test_proto.c
@@ -44,10 +50,14 @@ $(PLL_ARM64_BIN): test_pll.c test_framework.h ../a222pll/a222pll_logic.h | $(BUI
 $(DIM_ARM64_BIN): test_dim.c test_framework.h ../a222/dim.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
 	$(ARM64_CC) $(CFLAGS) -I../a222 -I../include -static -o $@ test_dim.c
 
-test-arm64: $(PROTO_ARM64_BIN) $(PLL_ARM64_BIN) $(DIM_ARM64_BIN)
+$(RAS_ARM64_BIN): test_ras.c test_framework.h ../a222/ras_decode.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
+	$(ARM64_CC) $(CFLAGS) -I../a222 -I../include -static -o $@ test_ras.c
+
+test-arm64: $(PROTO_ARM64_BIN) $(PLL_ARM64_BIN) $(DIM_ARM64_BIN) $(RAS_ARM64_BIN)
 	$(QEMU_ARM64) ./$(PROTO_ARM64_BIN)
 	$(QEMU_ARM64) ./$(PLL_ARM64_BIN)
 	$(QEMU_ARM64) ./$(DIM_ARM64_BIN)
+	$(QEMU_ARM64) ./$(RAS_ARM64_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
