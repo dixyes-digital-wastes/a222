@@ -1,0 +1,67 @@
+;
+; a222pll.inf — Hi1620 NIC_PLL1 Helper Driver
+; SPDX-License-Identifier: AGPL-3.0-or-later
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+DriverVer   = ; filled at build time by StampInf
+PnpLockdown = 1
+CatalogFile = a222pll.cat
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+a222pll.sys = 1,,
+
+[Manufacturer]
+%Provider% = dixyes,NT$ARCH$.10.0...22621
+
+; ACPI\DIXY9201 is the custom ACPI device ID exposing Hi1620 NIC_SUBCTRL MMIO (PA 0x1_4807_0000, 64 KiB)
+[dixyes.NT$ARCH$.10.0...22621]
+%A222Pll.AcpiDesc% = A222Pll_Install, ACPI\DIXY9201
+%A222Pll.RootDesc% = A222Pll_Install, ROOT\A222PLL
+
+[A222Pll_Install.NT]
+CopyFiles = A222Pll_CopyFiles
+
+[A222Pll_CopyFiles]
+a222pll.sys
+
+[A222Pll_Install.NT.HW]
+AddReg = A222Pll_HW.AddReg
+
+[A222Pll_HW.AddReg]
+HKR,,DeviceCharacteristics,0x10001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+
+[A222Pll_Install.NT.Services]
+AddService = a222pll,%SPSVCINST_ASSOCSERVICE%,A222Pll_Service_Inst
+
+[A222Pll_Service_Inst]
+DisplayName   = %A222Pll.SvcDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\a222pll.sys
+
+[A222Pll_Install.NT.Wdf]
+KmdfService = a222pll, A222Pll_wdfsect
+
+[A222Pll_wdfsect]
+KmdfLibraryVersion = $KMDFVERSION$
+
+[Strings]
+Provider               = "dixyes"
+SPSVCINST_ASSOCSERVICE = 0x00000002
+DiskName               = "a222pll Installation Disk"
+A222Pll.AcpiDesc       = "Hi1620 NIC PLL1 Helper (ACPI)"
+A222Pll.RootDesc       = "Hi1620 NIC PLL1 Helper (Forced Root)"
+A222Pll.SvcDesc        = "Hi1620 NIC PLL1 Helper Service"

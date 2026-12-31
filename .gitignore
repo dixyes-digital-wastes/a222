@@ -2,10 +2,16 @@
 .vscode
 *.vcxproj.user
 
-ARM64
-x64
-a222/
+ARM64/
+x64/
+a222/ARM64/
+a222/x64/
+a222pll/ARM64/
+a222pll/x64/
+a222ctl/ARM64/
+a222ctl/x64/
+a222ctl/build/
 play/
 tests/build/
-tools/build/
 packages/
+artifact-out/
