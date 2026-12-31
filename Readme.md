@@ -11,7 +11,7 @@
 | --- | --- | --- |
 | `PCI\VEN_19E5&DEV_A220` | HNS3 Ge（1G 电口，无 DCB） | INF 已配，未实测 |
 | `PCI\VEN_19E5&DEV_A221` | HNS3 25Ge（常见 1G 电口 PHY 如 RTL8211F，无 DCB） | 已验证 |
-| `PCI\VEN_19E5&DEV_A222` | HNS3 25Ge RDMA（10G/25G 光口，支持 DCB） | 已验证（10G SFP+） |
+| `PCI\VEN_19E5&DEV_A222` | HNS3 25Ge RDMA（10G/25G 光口，支持 DCB） | 已验证（10G SFP+ / 25G SFP28 RS-FEC） |
 | `PCI\VEN_19E5&DEV_A223` | HNS3 25Ge RDMA MACSec | INF 已配，MACSec 未做 |
 
 ## Quick Start
@@ -25,18 +25,20 @@ bcdedit /set testsigning on
 安装或临时加载：
 
 ```cmd
-pnputil /add-driver a222.inf /install
+pnputil /add-driver a222\a222.inf /install
+pnputil /add-driver a222pll\a222pll.inf /install
 :: WinPE 下直接：
-drvload a222.inf
+drvload a222pll\a222pll.inf
+drvload a222\a222.inf
 ```
 
-自己编译（需要 VS 2022 + WDK 10.0.26100.0）：
+自己编译（需要 VS 2022/2026 + WDK 10.0.26100/28000）：
 
 ```powershell
 msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
 ```
 
-纯 C 协议单测：
+纯 C 协议与 PLL 逻辑单测（`test_proto` + `test_pll`）：
 
 ```cmd
 :: Windows (Developer Command Prompt, nmake + cl)
@@ -48,7 +50,22 @@ cd tests && nmake /nologo /f Makefile.nmake test
 make -C tests test test-arm64
 ```
 
-Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p、静态 `VlanID`、Flow Control、Interrupt Moderation / `ITR`、Speed & Duplex 和 `NetworkAddress` 都可以在设备管理器的「高级」页里改。
+Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p、静态 `VlanID`、Flow Control、Interrupt Moderation / `ITR`、Speed & Duplex（含 25G）、`FecMode`（25G 默认自动 RS-FEC）、`NetworkAddress` 和 `Allow25GWithoutPllHelper` 都可以在设备管理器的「高级」页里改。
+
+## 仓库目录与模块
+
+- `a222/` — HNS3 v2 NIC 主驱动（KMDF 1.33 + NetAdapterCx 2.3，`AGPL-3.0-or-later`）
+- `a222pll/` — Hi1620 `NIC_PLL1` 1G/2G 辅助驱动（KMDF 1.33，绑定 `ACPI\DIXY9201` 与强制回退 `ROOT\A222PLL`，`AGPL-3.0-or-later`）
+- `a222ctl/` — 管理员诊断与控制工具（`info` / `stats` / `sfp` / `pll` / `pll hold` / `pll install-root` / `pll uninstall-root`，`MIT`）
+- `include/` — 共享 IOCTL 与 SFP 解析头文件 `a222_ioctl.h` / `a222pll_ioctl.h` / `a222_sfp.h`（`MIT`）
+- `tests/` — 纯 C 离线单元测试（`test_proto` + `test_pll`）
+
+### 25GbE 严格策略（`a222pll`）
+
+鲲鹏 920 桌面主板（如 D920L11）原厂 BIOS 会把 `NIC_PLL1` 降频到 1000 MHz，直接跑 25GbE 会产生高误码率。因此 `a222.sys` 默认执行严格策略：
+- 检测到 `a222pll.sys` 时，切 25G 前自动投票升频到 2000 MHz，降回 ≤10G / 休眠 / 卸载后释放投票回落 1000 MHz。
+- 未检测到 `a222pll.sys` 且 `Allow25GWithoutPllHelper = 0`（默认）时，严格封顶 10G。
+- 已通过 BIOS 补丁固化 `NIC_PLL1 = 2000 MHz` 且不装 `a222pll.sys` 的机器，可在高级属性里手动启用 `Allow25GWithoutPllHelper = 1`。
 
 ## 进度与路线图
 
@@ -57,7 +74,7 @@ Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1
 - **基础与多队列**：PF 初始化（CSQ / Packet Buffer / TC0 TM）、多向量 MSI-X + GL interrupt coalescing、最多 8 队列 RSS + multi-queue TX、shared TQP 启停与 RX parking 加固
 - **数据面与 offload**：driver-managed cached DMA zero-copy RX pool、IPv4/TCP/UDP TX/RX checksum offload（含 v2 UDP tunnel 端口 erratum 软件 fallback）、TCPv4/v6 LSOv2（含 8-BD 窗口 erratum bounce linearize）、HW GRO/RSC（`0x0C10`）、9K Jumbo 与 multi-BD RX
 - **过滤与 VLAN**：32 项 PF 硬件 multicast MAC 表（溢出自动 fallback 到 MC promisc）、IEEE 802.1Q VLAN / 802.1p tagging 与静态 `VlanID`
-- **介质、电源与诊断**：光口 SFP 速率/EEPROM/SFF-8472 DDM、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复、硬件 MAC/TQP stats 与 WDF IOCTL 诊断工具 `tools/a222diag.exe`
+- **介质、电源与诊断**：光口 SFP 速率/EEPROM/SFF-8472 DDM、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复、`a222pll` Hi1620 `NIC_PLL1` 1G/2G 投票切换、硬件 MAC/TQP stats 与管理员命令行工具 `a222ctl.exe`
 
 ### 还没做 / 后续计划
 
@@ -72,4 +89,5 @@ Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1
 
 ## 开源协议
 
-`AGPL-3.0-or-later`，详见 [LICENSE](LICENSE)。
+- 内核驱动（`a222/`、`a222pll/`）：`AGPL-3.0-or-later`，详见 [LICENSE](LICENSE)。
+- 公共 IOCTL 头文件（`include/`）与用户态工具（`a222ctl/`）：`MIT`。

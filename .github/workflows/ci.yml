@@ -41,6 +41,20 @@ jobs:
             Pop-Location
           }
 
+          Push-Location a222ctl
+          try {
+            nmake /nologo /f Makefile.nmake clean all
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            mt.exe -nologo -inputresource:"build\a222ctl.exe;#1" -out:"build\extracted.manifest"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $manifest = Get-Content -Raw "build\extracted.manifest"
+            if ($manifest -notmatch 'level="requireAdministrator"') {
+              throw "a222ctl.exe (nmake) is missing embedded requireAdministrator manifest"
+            }
+          } finally {
+            Pop-Location
+          }
+
   unit-tests-linux:
     name: Unit Tests (Linux x86_64 + ARM64)
     runs-on: ubuntu-latest
@@ -57,7 +71,7 @@ jobs:
         run: make -C tests clean test test-arm64
 
   build-driver:
-    name: Build Driver (ARM64 ${{ matrix.configuration }})
+    name: Build Drivers & CLI (ARM64 ${{ matrix.configuration }})
     needs: [unit-tests-windows]
     runs-on: windows-2025
     strategy:
@@ -81,7 +95,7 @@ jobs:
           nuget restore packages.config -PackagesDirectory packages
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build unsigned ARM64 driver and a222diag CLI
+      - name: Build unsigned ARM64 solution (a222 + a222pll + a222ctl)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -91,15 +105,16 @@ jobs:
           Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
           Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=arm64 -host_arch=amd64"
 
-          msbuild.exe a222.vcxproj /t:Rebuild /p:Configuration=${{ matrix.configuration }} /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false /m /nologo /v:minimal
+          msbuild.exe a222.sln /t:Rebuild /p:Configuration=${{ matrix.configuration }} /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false /m /nologo /v:minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          Push-Location tools
-          try {
-            nmake /nologo /f Makefile.nmake clean all
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } finally {
-            Pop-Location
+          $ctlExe = "ARM64\${{ matrix.configuration }}\a222ctl.exe"
+          $tmpManifest = Join-Path $env:TEMP "a222ctl-arm64.manifest"
+          mt.exe -nologo -inputresource:"$ctlExe;#1" -out:"$tmpManifest"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $manifest = Get-Content -Raw $tmpManifest
+          if ($manifest -notmatch 'level="requireAdministrator"') {
+            throw "$ctlExe is missing embedded requireAdministrator manifest"
           }
 
       - name: Verify unsigned output and stage artifact
@@ -107,26 +122,42 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $cfg = "${{ matrix.configuration }}"
-          $outDir = "ARM64\$cfg\a222"
-          $sys = Join-Path $outDir "a222.sys"
-          $inf = Join-Path $outDir "a222.inf"
-          $pdb = "ARM64\$cfg\a222.pdb"
+          $baseDir = "ARM64\$cfg"
 
-          if (-not (Test-Path $sys)) { throw "Missing $sys" }
-          if (-not (Test-Path $inf)) { throw "Missing $inf" }
+          $a222Dir = Join-Path $baseDir "a222"
+          $a222Sys = Join-Path $a222Dir "a222.sys"
+          $a222Inf = Join-Path $a222Dir "a222.inf"
+          $a222Pdb = Join-Path $baseDir "a222.pdb"
 
-          $sig = Get-AuthenticodeSignature $sys
-          Write-Host "a222.sys signature status: $($sig.Status)"
-          if ($sig.Status -ne "NotSigned") {
-            throw "Expected unsigned a222.sys, got $($sig.Status)"
+          $pllDir = Join-Path $baseDir "a222pll"
+          $pllSys = Join-Path $pllDir "a222pll.sys"
+          $pllInf = Join-Path $pllDir "a222pll.inf"
+          $pllPdb = Join-Path $baseDir "a222pll.pdb"
+
+          $ctlExe = Join-Path $baseDir "a222ctl.exe"
+          $ctlPdb = Join-Path $baseDir "a222ctl.pdb"
+
+          foreach ($f in @($a222Sys, $a222Inf, $pllSys, $pllInf, $ctlExe)) {
+            if (-not (Test-Path $f)) { throw "Missing $f" }
+          }
+
+          foreach ($sys in @($a222Sys, $pllSys)) {
+            $sig = Get-AuthenticodeSignature $sys
+            Write-Host "$sys signature status: $($sig.Status)"
+            if ($sig.Status -ne "NotSigned") {
+              throw "Expected unsigned $sys, got $($sig.Status)"
+            }
           }
 
           $stage = "artifact-out"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $sys, $inf, "LICENSE" $stage
-          if (Test-Path $pdb) { Copy-Item $pdb $stage }
-          if (Test-Path "tools\build\a222diag.exe") { Copy-Item "tools\build\a222diag.exe" $stage }
-          Get-ChildItem $stage
+          New-Item -ItemType Directory -Force -Path "$stage\a222", "$stage\a222pll" | Out-Null
+          Copy-Item $a222Sys, $a222Inf "$stage\a222"
+          if (Test-Path $a222Pdb) { Copy-Item $a222Pdb "$stage\a222" }
+          Copy-Item $pllSys, $pllInf "$stage\a222pll"
+          if (Test-Path $pllPdb) { Copy-Item $pllPdb "$stage\a222pll" }
+          Copy-Item $ctlExe, "LICENSE" $stage
+          if (Test-Path $ctlPdb) { Copy-Item $ctlPdb $stage }
+          Get-ChildItem -Recurse $stage
 
       - name: Upload unsigned driver artifact
         uses: actions/upload-artifact@v7

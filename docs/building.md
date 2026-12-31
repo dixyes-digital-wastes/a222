@@ -25,26 +25,29 @@
 nuget restore packages.config -PackagesDirectory packages
 ```
 
-编译：
+编译整个解决方案（同时构建 `a222`、`a222pll` 和 `a222ctl`）：
 
 ```powershell
 # ARM64 Release（日常使用）
-msbuild a222.vcxproj /p:Configuration=Release /p:Platform=ARM64
+msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
 
 # ARM64 Debug（带 DbgPrintEx 日志输出）
-msbuild a222.vcxproj /p:Configuration=Debug /p:Platform=ARM64
+msbuild a222.sln /p:Configuration=Debug /p:Platform=ARM64
 
 # 生成未签名产物（CI 默认方式，跳过 SignTool 和 Inf2Cat）
-msbuild a222.vcxproj /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false
+msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64 /p:SignMode=Off /p:EnableInf2Cat=false
 ```
 
-也可以在 VS IDE 里直接打开 `a222.sln` 选 `Release | ARM64` 构建。
+也可以在 VS IDE 里直接打开 `a222.sln` 选 `Release | ARM64` 构建，或单独用 `nmake` 编译 `a222ctl`：
 
-产物目录：`ARM64\Release\a222\`（或 `ARM64\Debug\a222\`），包含：
-- `a222.sys` — 驱动二进制
-- `a222.inf` — 由 `a222.inx` 经 `StampInf` 生成的安装文件
-- `a222.cat` — `Inf2Cat` 生成的 catalog（未签名构建不含此文件）
-- `ARM64\Release\a222.pdb` — 调试符号
+```cmd
+cd a222ctl && nmake /nologo /f Makefile.nmake all
+```
+
+产物目录：`ARM64\Release\`（或 `ARM64\Debug\`），包含：
+- `a222\a222.sys` / `a222.inf` / `a222.cat` 及 `a222.pdb` — HNS3 v2 NIC 驱动
+- `a222pll\a222pll.sys` / `a222pll.inf` / `a222pll.cat` 及 `a222pll.pdb` — Hi1620 `NIC_PLL1` 辅助驱动
+- `a222ctl.exe` 及 `a222ctl.pdb` — 诊断与控制工具（内嵌 UAC `requireAdministrator` manifest）
 
 ---
 
@@ -60,16 +63,18 @@ bcdedit /set testsigning on
 
 ### 给未签名产物（含 CI 下载包）自签
 
-CI 产出的 `a222-ARM64-*-unsigned` 只包含未签名的 `a222.sys` + `a222.inf`（及 `a222.pdb`），用户自行用测试证书签名后安装：
+CI 产出的 `a222-ARM64-*-unsigned` 包含未签名的 `a222\a222.sys` + `a222.inf`（及 `a222.pdb`）、`a222pll\a222pll.sys` + `a222pll.inf`（及 `a222pll.pdb`）与 `a222ctl.exe`（及 `a222ctl.pdb`），用户自行用测试证书签名后安装：
 
 ```powershell
 # 1. 生成本机代码签名测试证书（首次）
 $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=a222 Test" -CertStoreLocation Cert:\CurrentUser\My
 Export-Certificate -Cert $cert -FilePath a222-test.cer
 
-# 2. 生成 catalog 并签名（需 WDK 的 inf2cat / signtool）
-inf2cat /driver:. /os:10_VB_ARM64
-signtool sign /v /s My /n "a222 Test" /fd SHA256 a222.sys a222.cat
+# 2. 分别给 a222 与 a222pll 生成 catalog 并签名（需 WDK 的 inf2cat / signtool）
+inf2cat /driver:a222 /os:10_VB_ARM64
+signtool sign /v /s My /n "a222 Test" /fd SHA256 a222\a222.sys a222\a222.cat
+inf2cat /driver:a222pll /os:10_VB_ARM64
+signtool sign /v /s My /n "a222 Test" /fd SHA256 a222pll\a222pll.sys a222pll\a222pll.cat
 ```
 
 在目标机导入证书到 `Root` 和 `TrustedPublisher`：
@@ -84,8 +89,14 @@ certutil -addstore TrustedPublisher a222-test.cer
 常规 Windows：
 
 ```cmd
-:: 安装
-pnputil /add-driver a222.inf /install
+:: 安装 NIC 驱动与 PLL 辅助驱动（ACPI\DIXY9201 存在时自动绑定）
+pnputil /add-driver a222pll\a222pll.inf /install
+pnputil /add-driver a222\a222.inf /install
+
+:: 若主板无 ACPI\DIXY9201，可手动安装强制根枚举模式（需管理员）
+a222ctl pll install-root a222pll\a222pll.inf
+:: 卸载强制根枚举节点
+a222ctl pll uninstall-root
 
 :: 查看已安装的 oemXX.inf
 pnputil /enum-drivers
@@ -97,14 +108,15 @@ pnputil /delete-driver oemXX.inf /uninstall
 WinPE（测试签名或无签名校验环境）：
 
 ```cmd
-drvload a222.inf
+drvload a222pll\a222pll.inf
+drvload a222\a222.inf
 ```
 
 ---
 
 ## 4. 运行纯 C 单元测试
 
-`a222_proto.h` 不依赖 WDK，Windows 和 Linux 下都能直接编跑：
+`a222/a222_proto.h` 和 `a222pll/a222pll_logic.h` 不依赖 WDK，Windows 和 Linux 下都能直接编跑：
 
 ```cmd
 :: Windows (Developer Command Prompt, nmake + cl, /std:c11 /W4 /WX)
@@ -133,7 +145,8 @@ make -C tests clean
     :: 复现问题后停止
     logman stop a222 -ets
     ```
-- **内核调试器（KD）**：Debug 构建额外把关键信息打到 `DbgPrintEx(DPFLTR_IHVNETWORK_ID, ...)`，在 KD 里打开过滤即可看到：
+- **内核调试器（KD）**：Debug 构建额外把关键信息打到 `DbgPrintEx(DPFLTR_IHVNETWORK_ID, ...)`（`a222pll` 使用 `DPFLTR_IHVDRIVER_ID`），在 KD 里打开过滤即可看到：
   ```text
   ed nt!Kd_IHVNETWORK_Mask 0xF
+  ed nt!Kd_IHVDRIVER_Mask 0xF
   ```

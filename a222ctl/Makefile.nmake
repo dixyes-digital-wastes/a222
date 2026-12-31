@@ -1,0 +1,18 @@
+CC = cl
+MT = mt
+BUILD_DIR = build
+OUT_BIN = $(BUILD_DIR)\a222ctl.exe
+OUT_OBJ = $(BUILD_DIR)\a222ctl.obj
+
+CFLAGS = /nologo /std:c11 /O2 /MT /W4 /WX /utf-8 /I..\include
+LIBS = setupapi.lib
+
+all: $(OUT_BIN)
+
+$(OUT_BIN): a222ctl.c a222ctl.manifest ..\include\a222_ioctl.h ..\include\a222_sfp.h ..\include\a222pll_ioctl.h
+	@if not exist $(BUILD_DIR) mkdir $(BUILD_DIR)
+	$(CC) $(CFLAGS) /Fo$(OUT_OBJ) /Fe$(OUT_BIN) a222ctl.c /link /MANIFEST:NO $(LIBS)
+	$(MT) -nologo -manifest a222ctl.manifest -outputresource:$(OUT_BIN);1
+
+clean:
+	@if exist $(BUILD_DIR) rmdir /s /q $(BUILD_DIR)
