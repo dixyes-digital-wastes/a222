@@ -187,6 +187,15 @@ HKR, Ndi\params\*SpeedDuplex\enum,             "3",       0, %Speed100Half%
 HKR, Ndi\params\*SpeedDuplex\enum,             "4",       0, %Speed100Full%
 HKR, Ndi\params\*SpeedDuplex\enum,             "6",       0, %Speed1000Full%
 HKR, Ndi\params\*SpeedDuplex\enum,             "7",       0, %Speed10000Full%
+HKR, Ndi\params\*SpeedDuplex\enum,             "8",       0, %Speed25000Full%
+
+HKR, Ndi\params\FecMode,                       ParamDesc, 0, %FecMode%
+HKR, Ndi\params\FecMode,                       default,   0, "0"
+HKR, Ndi\params\FecMode,                       type,      0, "enum"
+HKR, Ndi\params\FecMode\enum,                  "0",       0, %FecAuto%
+HKR, Ndi\params\FecMode\enum,                  "1",       0, %Disabled%
+HKR, Ndi\params\FecMode\enum,                  "2",       0, %FecBaseR%
+HKR, Ndi\params\FecMode\enum,                  "3",       0, %FecRs%
 
 HKR, Ndi\params\NetworkAddress,                ParamDesc, 0, %NetworkAddress%
 HKR, Ndi\params\NetworkAddress,                default,   0, ""
@@ -195,6 +204,14 @@ HKR, Ndi\params\NetworkAddress,                LimitText, 0, "12"
 HKR, Ndi\params\NetworkAddress,                UpperCase, 0, "1"
 HKR, Ndi\params\NetworkAddress,                optional,  0, "1"
 
+; Opt-in override for BIOS-patched systems (NIC_PLL1=2000 MHz) without a222pll.sys.
+; Default 0 strictly caps max speed to 10G when a222pll is not present.
+HKR, Ndi\params\Allow25GWithoutPllHelper,      ParamDesc, 0, %Allow25GWithoutPllHelper%
+HKR, Ndi\params\Allow25GWithoutPllHelper,      default,   0, "0"
+HKR, Ndi\params\Allow25GWithoutPllHelper,      type,      0, "enum"
+HKR, Ndi\params\Allow25GWithoutPllHelper\enum, "0",       0, %Disabled%
+HKR, Ndi\params\Allow25GWithoutPllHelper\enum, "1",       0, %Enabled%
+
 [interrupt.reg]
 HKR, "Interrupt Management\Affinity Policy", DevicePolicy, 0x00010001, 5
 HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
@@ -202,6 +219,13 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 
 [File_Copy]
 a222.sys
+
+[HNS3.NT.HW]
+AddReg = HNS3.HW.AddReg
+
+[HNS3.HW.AddReg]
+HKR,,DeviceCharacteristics,0x10001,0x100
+HKR,,Security,,"D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
 [HNS3.NT.Wdf]
 KmdfService = %ServiceName%, wdf
@@ -284,4 +308,10 @@ Speed100Half = "100 Mbps Half Duplex"
 Speed100Full = "100 Mbps Full Duplex"
 Speed1000Full = "1.0 Gbps Full Duplex"
 Speed10000Full = "10 Gbps Full Duplex"
+Speed25000Full = "25 Gbps Full Duplex"
+FecMode = "Forward Error Correction (FEC)"
+FecAuto = "Auto (RS-FEC on 25G)"
+FecBaseR = "Base-R (Firecode)"
+FecRs = "RS-FEC (Clause 108)"
 NetworkAddress = "Network Address"
+Allow25GWithoutPllHelper = "Allow 25G Without PLL Helper"

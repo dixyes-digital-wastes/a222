@@ -1676,6 +1676,14 @@ static void TestInfTuningHelpers(void) {
     ASSERT_FALSE(sp.Valid);
     ASSERT_EQ(sp.SpeedMbps, 10000u);
 
+    /* *SpeedDuplex 25G Full on Fiber: rejected without 25G bit, accepted with 0x0007 */
+    A222SpeedDuplexResolve(A222_SPEED_DUPLEX_25G_FULL, A222_MEDIA_FIBER, 0x0003u, 1u, &sp);
+    ASSERT_FALSE(sp.Valid);
+    A222SpeedDuplexResolve(A222_SPEED_DUPLEX_25G_FULL, A222_MEDIA_FIBER, 0x0007u, 1u, &sp);
+    ASSERT_TRUE(sp.Valid && sp.Forced && !sp.Autoneg && sp.FullDuplex);
+    ASSERT_EQ(sp.SpeedMbps, 25000u);
+    ASSERT_EQ(sp.FwSpeed, 2u);
+
     /* *SpeedDuplex on Copper (0x00C1 = 10M|100M|1G) */
     A222PhyRegPlan phy;
     /* 1G Full -> restricted autoneg (ANAR clears 10/100, GBCR sets 1000FULL) */
@@ -1809,6 +1817,68 @@ static void TestSfpEepromUnpackAndSff8472Parse(void) {
     ASSERT_TRUE(A222CsqSlotCompleted(1020u, 6u, 5u, 5u, 1024u));
 }
 
+static void TestSpeedAbilityClampCapAndFecResolve(void) {
+    /* D920S10 FW 1.9.19.2 MAC2: DefaultSpeed=2 (25G) with SpeedAbility=0x0001 (1G only) */
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_25G, 0x0001u), A222_FW_SPEED_1G);
+
+    /* D920S10 1G copper (10M|100M|1G = 0x00C1) */
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_1G, 0x00C1u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_25G, 0x00C1u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_100M, 0x00C1u), A222_FW_SPEED_100M);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_10M, 0x00C1u), A222_FW_SPEED_10M);
+
+    /* D920L11 10G/25G fiber (1G|10G|25G = 0x0007 and 1G|10G = 0x0003) */
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_25G, 0x0007u), A222_FW_SPEED_25G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_10G, 0x0007u), A222_FW_SPEED_10G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_1G, 0x0007u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_25G, 0x0003u), A222_FW_SPEED_10G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(0xFFu, 0x0003u), A222_FW_SPEED_10G);
+
+    /* Lower-speed-only & zero-ability fallbacks */
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_1G, 0x00C0u), A222_FW_SPEED_100M);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_1G, 0x0080u), A222_FW_SPEED_10M);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_25G, 0x0000u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(0xFFu, 0x0000u), A222_FW_SPEED_1G);
+
+    /* Higher-speed abilities */
+    ASSERT_EQ(A222ClampFwSpeedToAbility(A222_FW_SPEED_100G, 0x001Fu), A222_FW_SPEED_100G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(0xFFu, A222_MAC_SPEED_40G_BIT), A222_FW_SPEED_40G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(0xFFu, A222_MAC_SPEED_50G_R1_BIT), A222_FW_SPEED_50G);
+    ASSERT_EQ(A222ClampFwSpeedToAbility(0xFFu, A222_MAC_SPEED_200G_R4_BIT), A222_FW_SPEED_200G);
+
+    /* A222CapFwSpeedBelow25G across 25G/10G/1G/100M/10M/0 masks */
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0007u), A222_FW_SPEED_10G);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0006u), A222_FW_SPEED_10G);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0003u), A222_FW_SPEED_10G);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0004u), A222_FW_SPEED_1G); /* 25G-only without 10G bit */
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0001u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x00C1u), A222_FW_SPEED_1G);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x00C0u), A222_FW_SPEED_100M);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0080u), A222_FW_SPEED_10M);
+    ASSERT_EQ(A222CapFwSpeedBelow25G(0x0000u), A222_FW_SPEED_1G);
+
+    /* A222ResolveFecModeForSpeed across AUTO/OFF/BASER/RS and 1G/10G/25G */
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_AUTO, A222_FW_SPEED_25G), A222_FEC_MODE_RS);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_AUTO, A222_FW_SPEED_10G), A222_FEC_MODE_OFF);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_AUTO, A222_FW_SPEED_1G), A222_FEC_MODE_OFF);
+
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_OFF, A222_FW_SPEED_25G), A222_FEC_MODE_OFF);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_OFF, A222_FW_SPEED_10G), A222_FEC_MODE_OFF);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_OFF, A222_FW_SPEED_1G), A222_FEC_MODE_OFF);
+
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_RS, A222_FW_SPEED_25G), A222_FEC_MODE_RS);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_RS, A222_FW_SPEED_10G), A222_FEC_MODE_OFF);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_RS, A222_FW_SPEED_1G), A222_FEC_MODE_OFF);
+
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_BASER, A222_FW_SPEED_25G), A222_FEC_MODE_BASER);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_BASER, A222_FW_SPEED_10G), A222_FEC_MODE_BASER);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(A222_REG_FEC_BASER, A222_FW_SPEED_1G), A222_FEC_MODE_OFF);
+
+    /* Unknown registry FecMode falls back to AUTO semantics */
+    ASSERT_EQ(A222ResolveFecModeForSpeed(99u, A222_FW_SPEED_25G), A222_FEC_MODE_RS);
+    ASSERT_EQ(A222ResolveFecModeForSpeed(99u, A222_FW_SPEED_10G), A222_FEC_MODE_OFF);
+}
+
 int main(void) {
     RUN_TEST(TestStructLayout);
     RUN_TEST(TestCsqNextIndex);
@@ -1844,6 +1914,7 @@ int main(void) {
     RUN_TEST(TestSpecialOpcodeAndMacStatsUnpack);
     RUN_TEST(TestInfTuningHelpers);
     RUN_TEST(TestSfpEepromUnpackAndSff8472Parse);
+    RUN_TEST(TestSpeedAbilityClampCapAndFecResolve);
 
     TEST_SUMMARY();
     return gTestsFailed == 0 ? 0 : 1;

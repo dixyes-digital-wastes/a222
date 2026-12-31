@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 #pragma once
 
 // Shared kernel/user diagnostic IOCTL interface for a222 (HNS3 v2)
@@ -12,9 +13,14 @@ DEFINE_GUID(
 );
 
 #define A222_DIAG_VERSION        1u
+#define A222_DIAG_MAC_STATS_V1   87u
 #define A222_DIAG_MAX_MAC_STATS  105u
 #define A222_DIAG_MAX_QUEUES     8u
 #define A222_DIAG_SFP_MAX_EEPROM 640u
+
+#define A222_DIAG_MEDIA_FIBER     1u
+#define A222_DIAG_MEDIA_COPPER    2u
+#define A222_DIAG_MEDIA_BACKPLANE 3u
 
 #define FILE_DEVICE_A222_DIAG 0x8022u
 

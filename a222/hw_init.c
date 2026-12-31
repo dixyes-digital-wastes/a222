@@ -56,6 +56,13 @@ typedef struct _A222ConfigSpeedDupCmd
     BYTE rsv1[17];
 } A222ConfigSpeedDupCmd;
 
+typedef struct _A222ConfigFecCmd
+{
+    BYTE fecMode;
+    BYTE defaultConfig;
+    BYTE rsv[22];
+} A222ConfigFecCmd;
+
 typedef struct _A222ConfigMaxFrmSizeCmd
 {
     USHORT maxFrmSize;
@@ -363,6 +370,7 @@ typedef struct _A222SfpInfoCmd
 
 C_ASSERT(sizeof(A222UmvSpcAlcCmd) == 24);
 C_ASSERT(sizeof(A222ConfigSpeedDupCmd) == 24);
+C_ASSERT(sizeof(A222ConfigFecCmd) == 24);
 C_ASSERT(sizeof(A222ConfigMaxFrmSizeCmd) == 24);
 C_ASSERT(sizeof(A222CommonLbCmd) == 24);
 C_ASSERT(sizeof(A222TxBuffAllocCmd) == 24);
@@ -486,6 +494,337 @@ static NTSTATUS A222ConfigureSpeedDup(
     _In_ BYTE fwSpeed
 ) {
     return A222ConfigureSpeedDupEx(adapter, fwSpeed, TRUE);
+}
+
+#define A222_SFP_CAP_MAX_RETRIES 3u
+#define A222_PLL_ACQUIRE_MAX_RETRIES 3u
+
+static VOID A222ConfigureFecForSpeedLocked(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE fwSpeed,
+    _In_ BOOLEAN forceSend
+) {
+    if (adapter->Config.MediaType != A222_MEDIA_TYPE_FIBER ||
+        !adapter->SupportFecConfig) {
+        return;
+    }
+
+    BOOLEAN shouldSend = (forceSend ||
+        fwSpeed == A222_FW_SPEED_25G ||
+        adapter->ConfiguredFecMode != A222_REG_FEC_AUTO) ? TRUE : FALSE;
+    if (!shouldSend) {
+        return;
+    }
+
+    // IEEE 802.3by/802.3cc 25G optical defaults to RS-FEC (Clause 108).
+    // IMP 0x0309 (10G -> 25G) leaves FEC=0 unless 0x031A explicitly sets RS-FEC.
+    BYTE fecByte = A222ResolveFecModeForSpeed(adapter->ConfiguredFecMode, fwSpeed);
+
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_CONFIG_FEC_MODE, FALSE);
+    A222ConfigFecCmd *req = (A222ConfigFecCmd *)desc.data;
+    req->fecMode = fecByte;
+    req->defaultConfig = 0u;
+
+    USHORT fwRet = 0u;
+    NTSTATUS status = ExecuteCommandsPassiveSyncEx(
+        adapter,
+        &adapter->CSQ,
+        &desc,
+        1u,
+        30u,
+        TRUE,
+        &fwRet
+    );
+    if (!NT_SUCCESS(status)) {
+        A222LogError("CONFIG_FEC_MODE (0x031A, mode=0x%02x, fwRet=%u) failed: 0x%08lx\n",
+            fecByte, fwRet, status);
+    } else if (fwRet == A222_CMD_RET_NOT_SUPPORTED) {
+        adapter->SupportFecConfig = FALSE;
+        A222LogInfo("CONFIG_FEC_MODE (0x031A) not supported by firmware\n");
+    } else {
+        A222LogInfo("FEC configured (0x031A): mode=0x%02x for fwSpeed=%u\n", fecByte, fwSpeed);
+    }
+}
+
+static VOID A222RefreshSfpCachedInfoLocked(
+    _In_ A222_ADAPTER *adapter
+) {
+    if (!adapter->SupportSfpQuery || !A222IsCsqReady(adapter)) {
+        return;
+    }
+
+    A222CmdDesc desc;
+    A222InitCmdDesc(&desc, A222_OPC_GET_SFP_INFO, TRUE);
+    A222SfpInfoCmd *resp = (A222SfpInfoCmd *)desc.data;
+    resp->queryType = 1u;
+
+    USHORT fwRet = 0u;
+    NTSTATUS status = ExecuteCommandsSyncEx(
+        adapter,
+        &adapter->CSQ,
+        &desc,
+        1u,
+        0u,
+        TRUE,
+        &fwRet
+    );
+    if (NT_SUCCESS(status) && fwRet == 0u) {
+        adapter->SfpActiveSpeed = resp->speed;
+        adapter->SfpSpeedAbility = resp->speedAbility;
+        adapter->SfpModuleType = resp->moduleType;
+        adapter->SfpActiveFec = resp->activeFec;
+        adapter->SfpFecAbility = resp->fecAbility;
+        adapter->SfpAutoneg = resp->autoneg;
+        adapter->SfpAutonegAbility = resp->autonegAbility;
+        adapter->SfpLaneNum = resp->laneNum;
+    }
+}
+
+static inline BOOLEAN A222CanUse25G(
+    _In_ A222_ADAPTER *adapter
+) {
+    return (A222PllClientIsConnected(adapter) || adapter->Allow25GWithoutPllHelper)
+        ? TRUE : FALSE;
+}
+
+// Enforces the strict 25G NIC_PLL1 policy and critical bring-up/tear-down ordering:
+// - Bringing up 25G: Acquire2G BEFORE 0x0309 (and bounce 10G -> 25G if PLL rose from 1G
+//   or on first 25G config when boot PLL was not 2G so IMP refreshes 10600f14/f18 to 1000 MHz).
+// - Without a222pll: strictly cap below 25G unless Allow25GWithoutPllHelper == 1.
+// - Dropping to <=10G: configure <=10G via 0x0309 FIRST, then Release2G.
+// Caller must hold adapter->MacStateLock at PASSIVE_LEVEL.
+static NTSTATUS A222ApplySpeedWithPllPolicyLocked(
+    _In_ A222_ADAPTER *adapter,
+    _In_ BYTE requestedFwSpeed,
+    _In_ BOOLEAN fullDuplex,
+    _Out_opt_ ULONG *appliedSpeedMbps
+) {
+    BYTE targetFwSpeed = requestedFwSpeed;
+    BOOLEAN needBounce10To25 = FALSE;
+    BOOLEAN cappedByPolicy = FALSE;
+    BOOLEAN cappedByAcquireFail = FALSE;
+    BOOLEAN supports25G = (
+        (adapter->Config.SpeedAbility & A222_MAC_SPEED_25G_BIT) != 0u &&
+        adapter->Config.MediaType != A222_MEDIA_TYPE_COPPER
+    ) ? TRUE : FALSE;
+
+    if (requestedFwSpeed == A222_FW_SPEED_25G) {
+        if (!supports25G) {
+            targetFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+        } else if (A222PllClientIsConnected(adapter)) {
+            if (adapter->Pll25GAcquireDenied ||
+                adapter->Pll25GAcquireRetryCount >= A222_PLL_ACQUIRE_MAX_RETRIES) {
+                targetFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+                cappedByPolicy = TRUE;
+                cappedByAcquireFail = TRUE;
+            } else {
+                BOOLEAN raisedFrom1G = FALSE;
+                BOOLEAN bootWas2G = FALSE;
+                NTSTATUS pllStatus = A222PllClientAcquire2G(adapter, &raisedFrom1G, &bootWas2G);
+                if (NT_SUCCESS(pllStatus)) {
+                    adapter->Pll25GAcquireDenied = FALSE;
+                    adapter->Pll25GAcquireRetryCount = 0u;
+                    if (raisedFrom1G || (!bootWas2G && adapter->LastConfiguredFwSpeed == 0xFFu)) {
+                        needBounce10To25 = TRUE;
+                    }
+                } else {
+                    if (pllStatus == STATUS_NOT_SUPPORTED) {
+                        adapter->Pll25GAcquireDenied = TRUE;
+                        A222LogError(
+                            "a222pll Acquire2G unsupported (STATUS_NOT_SUPPORTED); capping speed below 25G until reconnect\n"
+                        );
+                    } else {
+                        adapter->Pll25GAcquireRetryCount++;
+                        A222LogError(
+                            "a222pll Acquire2G failed (0x%08lx, retry %lu/%u); capping speed below 25G\n",
+                            pllStatus,
+                            adapter->Pll25GAcquireRetryCount,
+                            A222_PLL_ACQUIRE_MAX_RETRIES
+                        );
+                    }
+                    targetFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+                    cappedByPolicy = TRUE;
+                    cappedByAcquireFail = TRUE;
+                }
+            }
+        } else if (adapter->Allow25GWithoutPllHelper) {
+            if (!adapter->Pll25GCapLogged) {
+                A222LogInfo(
+                    "WARNING: Allowing 25G without a222pll (Allow25GWithoutPllHelper=1; relying on BIOS NIC_PLL1=2000 MHz)\n"
+                );
+                adapter->Pll25GCapLogged = TRUE;
+            }
+        } else {
+            if (!adapter->Pll25GCapLogged) {
+                A222LogInfo("a222pll not found; capping max speed below 25G\n");
+                adapter->Pll25GCapLogged = TRUE;
+            }
+            targetFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+            cappedByPolicy = TRUE;
+        }
+    }
+
+    ULONG targetMbps = A222FwSpeedToMbps(targetFwSpeed);
+    if (targetMbps == 0u) {
+        targetMbps = adapter->CurrentSpeedMbps;
+    }
+
+    BOOLEAN skipMacWrite = (
+        cappedByAcquireFail &&
+        targetFwSpeed != A222_FW_SPEED_25G &&
+        adapter->LastConfiguredFwSpeed == targetFwSpeed &&
+        adapter->CurrentSpeedMbps == targetMbps
+    ) ? TRUE : FALSE;
+
+    NTSTATUS status = STATUS_SUCCESS;
+    BYTE prevFwSpeed = adapter->LastConfiguredFwSpeed;
+    if (!skipMacWrite) {
+        if (needBounce10To25) {
+            A222LogInfo("NIC_PLL1 2G bring-up; bouncing 0x0309 (10G -> 25G) so IMP refreshes MAC clock\n");
+            if (NT_SUCCESS(A222ConfigureSpeedDupEx(adapter, A222_FW_SPEED_10G, TRUE))) {
+                adapter->LastConfiguredFwSpeed = A222_FW_SPEED_10G;
+            }
+        }
+
+        status = A222ConfigureSpeedDupEx(adapter, targetFwSpeed, fullDuplex);
+        if (NT_SUCCESS(status)) {
+            adapter->LastConfiguredFwSpeed = targetFwSpeed;
+            BOOLEAN droppedFrom25G = (prevFwSpeed == A222_FW_SPEED_25G &&
+                targetFwSpeed != A222_FW_SPEED_25G) ? TRUE : FALSE;
+            A222ConfigureFecForSpeedLocked(adapter, targetFwSpeed, droppedFrom25G);
+        }
+    }
+
+    if (targetFwSpeed != A222_FW_SPEED_25G) {
+        (VOID)A222PllClientRelease2G(adapter);
+        adapter->SpeedCappedByPllPolicy = cappedByPolicy;
+    } else if (!NT_SUCCESS(status)) {
+        if (adapter->LastConfiguredFwSpeed != A222_FW_SPEED_25G) {
+            (VOID)A222PllClientRelease2G(adapter);
+        }
+    } else {
+        adapter->SpeedCappedByPllPolicy = FALSE;
+    }
+
+    if (appliedSpeedMbps != NULL) {
+        *appliedSpeedMbps = targetMbps;
+    }
+    return status;
+}
+
+_Use_decl_annotations_
+VOID A222DropMacSpeedForTeardownLocked(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL || !A222IsCsqReady(adapter)) {
+        return;
+    }
+    if (adapter->LastConfiguredFwSpeed == A222_FW_SPEED_25G ||
+        adapter->CurrentSpeedMbps == 25000u) {
+        BYTE capFw = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+        ULONG capMbps = A222FwSpeedToMbps(capFw);
+        if (capMbps == 0u) {
+            capMbps = 1000u;
+        }
+        (VOID)A222ConfigureSpeedDup(adapter, capFw);
+        adapter->LastConfiguredFwSpeed = capFw;
+        adapter->CurrentSpeedMbps = capMbps;
+    }
+}
+
+_Use_decl_annotations_
+VOID A222OnPllHelperArrived(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL) {
+        return;
+    }
+
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+    if (!adapter->HardwareInitialized ||
+        adapter->Suspended ||
+        !adapter->InD0 ||
+        !A222IsCsqReady(adapter) ||
+        adapter->Config.MediaType != A222_MEDIA_TYPE_FIBER) {
+        KeReleaseMutex(&adapter->MacStateLock, FALSE);
+        return;
+    }
+
+    adapter->Pll25GCapLogged = FALSE;
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    adapter->SfpCapRetryCount = 0u;
+
+    BOOLEAN want25G = FALSE;
+    if ((!adapter->FiberSpeedForced ||
+         adapter->ConfiguredSpeedDuplex == A222_SPEED_DUPLEX_25G_FULL) &&
+        (adapter->Config.SpeedAbility & A222_MAC_SPEED_25G_BIT) != 0u) {
+        if (adapter->SpeedCappedByPllPolicy ||
+            adapter->SfpActiveSpeed == 25000u ||
+            (adapter->SfpActiveSpeed == 0u &&
+             ((adapter->SfpSpeedAbility & A222_MAC_SPEED_25G_BIT) != 0u ||
+              A222ClampFwSpeedToAbility(adapter->Config.DefaultSpeed, adapter->Config.SpeedAbility) == A222_FW_SPEED_25G))) {
+            want25G = TRUE;
+        }
+    }
+
+    if (want25G && (adapter->CurrentSpeedMbps != 25000u || !A222PllClientHasVote(adapter))) {
+        ULONG prevMbps = adapter->CurrentSpeedMbps;
+        ULONG appliedMbps = prevMbps;
+        NTSTATUS status = A222ApplySpeedWithPllPolicyLocked(
+            adapter,
+            A222_FW_SPEED_25G,
+            TRUE,
+            &appliedMbps
+        );
+        if (NT_SUCCESS(status) && appliedMbps != prevMbps) {
+            adapter->CurrentSpeedMbps = appliedMbps;
+            (VOID)A222ConfigurePortShaper(adapter, appliedMbps);
+            A222RefreshSfpCachedInfoLocked(adapter);
+            A222LogInfo("a222pll arrived: promoted Fiber link target to %lu Mbps\n", appliedMbps);
+        }
+    }
+
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
+}
+
+_Use_decl_annotations_
+VOID A222OnPllHelperRemoving(
+    A222_ADAPTER *adapter
+) {
+    if (adapter == NULL) {
+        return;
+    }
+
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    if (adapter->HardwareInitialized &&
+        !adapter->Suspended &&
+        adapter->InD0 &&
+        A222IsCsqReady(adapter) &&
+        !adapter->Allow25GWithoutPllHelper) {
+        if (adapter->CurrentSpeedMbps == 25000u ||
+            adapter->LastConfiguredFwSpeed == A222_FW_SPEED_25G) {
+            BYTE targetFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+            ULONG targetMbps = A222FwSpeedToMbps(targetFwSpeed);
+            if (targetMbps == 0u) {
+                targetMbps = 1000u;
+            }
+            A222LogInfo("a222pll removing; dropping MAC speed from 25G to %lu Mbps before releasing PLL vote\n",
+                targetMbps);
+            (VOID)A222ConfigureSpeedDup(adapter, targetFwSpeed);
+            A222ConfigureFecForSpeedLocked(adapter, targetFwSpeed, TRUE);
+            adapter->LastConfiguredFwSpeed = targetFwSpeed;
+            adapter->CurrentSpeedMbps = targetMbps;
+            adapter->SpeedCappedByPllPolicy = TRUE;
+            (VOID)A222ConfigurePortShaper(adapter, targetMbps);
+        }
+    }
+
+    (VOID)A222PllClientRelease2G(adapter);
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
 }
 
 static NTSTATUS A222ConfigureMacPause(
@@ -930,8 +1269,11 @@ static NTSTATUS A222InitMac(
     ULONG initialMtu = (adapter->MtuSize != 0u) ? adapter->MtuSize : A222_DEFAULT_MTU;
     ULONG mps = A222MtuToMps(initialMtu);
 
-    // 0x0309: Speed & duplex (apply *SpeedDuplex on Fiber when valid & supported)
-    BYTE initFwSpeed = adapter->Config.DefaultSpeed;
+    // 0x0309: Speed & duplex (clamp DefaultSpeed to SpeedAbility; apply *SpeedDuplex on Fiber)
+    BYTE initFwSpeed = A222ClampFwSpeedToAbility(
+        adapter->Config.DefaultSpeed,
+        adapter->Config.SpeedAbility
+    );
     adapter->FiberSpeedForced = FALSE;
     if (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER &&
         adapter->ConfiguredSpeedDuplex != A222_SPEED_DUPLEX_AUTO) {
@@ -940,7 +1282,7 @@ static NTSTATUS A222InitMac(
             adapter->ConfiguredSpeedDuplex,
             adapter->Config.MediaType,
             adapter->Config.SpeedAbility,
-            adapter->Config.DefaultSpeed,
+            initFwSpeed,
             &speedPlan
         );
         if (speedPlan.Valid && speedPlan.Forced) {
@@ -958,11 +1300,18 @@ static NTSTATUS A222InitMac(
         }
     }
 
-    NTSTATUS status = A222ConfigureSpeedDup(adapter, initFwSpeed);
+    ULONG appliedSpeedMbps = adapter->CurrentSpeedMbps;
+    NTSTATUS status = A222ApplySpeedWithPllPolicyLocked(
+        adapter,
+        initFwSpeed,
+        TRUE,
+        &appliedSpeedMbps
+    );
     if (!NT_SUCCESS(status)) {
         A222LogError("CONFIG_SPEED_DUP (0x0309) failed: 0x%08lx\n", status);
         return status;
     }
+    adapter->CurrentSpeedMbps = appliedSpeedMbps;
 
     // 0x0308: Max / min frame size
     {
@@ -1769,39 +2118,157 @@ static NTSTATUS A222QueryAndUpdateSfpSpeed(
     adapter->SfpAutonegAbility = resp->autonegAbility;
     adapter->SfpLaneNum = resp->laneNum;
 
-    if (resp->speedAbility == 0u && adapter->FiberSpeedForced) {
-        // Legacy FW returns nominal SFP speed when speedAbility == 0; do not clobber
-        // user-forced Fiber speed or TM port shaper.
+    if (adapter->FiberSpeedForced) {
+        // User forced Fiber speed via *SpeedDuplex; keep cached SFP metadata only.
         return STATUS_SUCCESS;
     }
 
-    if (resp->speed > 0u && resp->speed != adapter->CurrentSpeedMbps) {
-        adapter->CurrentSpeedMbps = resp->speed;
-        A222LogInfo(
-            "SFP speed updated: %lu Mbps (speedAbility=0x%08lx modType=0x%lx fec=%u/%u)\n",
-            resp->speed,
-            resp->speedAbility,
-            resp->moduleType,
-            resp->activeFec,
-            resp->fecAbility
-        );
+    BOOLEAN portSupports25G = (
+        (adapter->Config.SpeedAbility & A222_MAC_SPEED_25G_BIT) != 0u &&
+        adapter->Config.MediaType != A222_MEDIA_TYPE_COPPER
+    ) ? TRUE : FALSE;
 
-        if (resp->speedAbility == 0u) {
-            BYTE fwSpeed = A222MbpsToFwSpeed(resp->speed);
-            if (fwSpeed != 0xFFu) {
-                NTSTATUS spdStatus = A222ConfigureSpeedDup(adapter, fwSpeed);
-                if (!NT_SUCCESS(spdStatus)) {
-                    A222LogError("Failed to push SFP speed %lu Mbps via 0x0309: 0x%08lx\n",
-                        resp->speed, spdStatus);
+    // Only enter the 25G PLL policy path when IMP actively reports 25000 Mbps
+    // or when previously capped by PLL policy on a 25G-capable SFP module
+    // (uncapping after a222pll arrives). When uncapped on a dual-rate 25G SFP28
+    // linked to a 10G peer (resp->speed == 10000), accept 10000 Mbps and release
+    // any held 2G vote rather than forcing 0x0309(25G).
+    BOOLEAN want25GPolicy = FALSE;
+    if (portSupports25G) {
+        if (resp->speed == 25000u) {
+            want25GPolicy = TRUE;
+        } else if (adapter->SpeedCappedByPllPolicy &&
+                   (resp->speedAbility & A222_MAC_SPEED_25G_BIT) != 0u) {
+            want25GPolicy = TRUE;
+        }
+    }
+
+    if (want25GPolicy) {
+        BOOLEAN pllConnected = A222PllClientIsConnected(adapter);
+        BOOLEAN pllAcquireBlocked = (
+            adapter->Pll25GAcquireDenied ||
+            adapter->Pll25GAcquireRetryCount >= A222_PLL_ACQUIRE_MAX_RETRIES
+        ) ? TRUE : FALSE;
+        BYTE capFwSpeed = A222CapFwSpeedBelow25G(adapter->Config.SpeedAbility);
+        ULONG capSpeedMbps = A222FwSpeedToMbps(capFwSpeed);
+        if (capSpeedMbps == 0u) {
+            capSpeedMbps = 1000u;
+        }
+        BOOLEAN needUpdate = FALSE;
+
+        if (pllConnected && !pllAcquireBlocked) {
+            adapter->SfpCapRetryCount = 0u;
+            if (!A222PllClientHasVote(adapter) ||
+                adapter->CurrentSpeedMbps != 25000u ||
+                adapter->LastConfiguredFwSpeed != A222_FW_SPEED_25G) {
+                needUpdate = TRUE;
+            }
+        } else if (!pllConnected && adapter->Allow25GWithoutPllHelper) {
+            adapter->SfpCapRetryCount = 0u;
+            if (adapter->CurrentSpeedMbps != 25000u ||
+                adapter->LastConfiguredFwSpeed != A222_FW_SPEED_25G) {
+                needUpdate = TRUE;
+            }
+        } else {
+            // Strict policy: cap below 25G when a222pll is absent or Acquire2G
+            // was denied / exhausted retries. Mark capped so dynamic a222pll
+            // arrival or reconnect immediately promotes this SFP28 port to 25G.
+            adapter->SpeedCappedByPllPolicy = TRUE;
+            if (adapter->CurrentSpeedMbps != capSpeedMbps ||
+                adapter->LastConfiguredFwSpeed != capFwSpeed) {
+                needUpdate = TRUE;
+            } else if (!pllConnected &&
+                       resp->speed == 25000u &&
+                       resp->speedAbility != 0u &&
+                       !A222CanUse25G(adapter) &&
+                       adapter->SfpCapRetryCount < A222_SFP_CAP_MAX_RETRIES) {
+                needUpdate = TRUE;
+                adapter->SfpCapRetryCount++;
+                if (adapter->SfpCapRetryCount == A222_SFP_CAP_MAX_RETRIES) {
+                    A222LogInfo(
+                        "SFP still reporting 25000 Mbps after %lu cap retries; throttling further 0x0309 pushes\n",
+                        adapter->SfpCapRetryCount
+                    );
                 }
             }
         }
 
-        NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, resp->speed);
-        if (!NT_SUCCESS(shaperStatus)) {
-            A222LogError("Failed to update port shaper for %lu Mbps: 0x%08lx\n",
-                resp->speed, shaperStatus);
+        if (needUpdate) {
+            ULONG prevMbps = adapter->CurrentSpeedMbps;
+            ULONG appliedMbps = capSpeedMbps;
+            NTSTATUS spdStatus = A222ApplySpeedWithPllPolicyLocked(
+                adapter,
+                A222_FW_SPEED_25G,
+                TRUE,
+                &appliedMbps
+            );
+            if (!NT_SUCCESS(spdStatus)) {
+                A222LogError("Failed to apply SFP 25G policy via 0x0309: 0x%08lx\n", spdStatus);
+            } else if (appliedMbps != prevMbps) {
+                adapter->CurrentSpeedMbps = appliedMbps;
+                A222RefreshSfpCachedInfoLocked(adapter);
+                A222LogInfo(
+                    "SFP speed updated: %lu Mbps (raw=%lu Mbps speedAbility=0x%08lx modType=0x%lx fec=%u/%u)\n",
+                    appliedMbps,
+                    resp->speed,
+                    resp->speedAbility,
+                    resp->moduleType,
+                    adapter->SfpActiveFec,
+                    adapter->SfpFecAbility
+                );
+                NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, appliedMbps);
+                if (!NT_SUCCESS(shaperStatus)) {
+                    A222LogError("Failed to update port shaper for %lu Mbps: 0x%08lx\n",
+                        appliedMbps, shaperStatus);
+                }
+            }
         }
+    } else if (resp->speed > 0u) {
+        if (resp->speed != adapter->CurrentSpeedMbps) {
+            adapter->SfpCapRetryCount = 0u;
+            BYTE fwSpeed = A222MbpsToFwSpeed(resp->speed);
+            if (resp->speedAbility == 0u && fwSpeed != 0xFFu) {
+                NTSTATUS spdStatus = A222ApplySpeedWithPllPolicyLocked(
+                    adapter,
+                    fwSpeed,
+                    TRUE,
+                    NULL
+                );
+                if (!NT_SUCCESS(spdStatus)) {
+                    A222LogError("Failed to push SFP speed %lu Mbps via 0x0309: 0x%08lx\n",
+                        resp->speed, spdStatus);
+                }
+            } else {
+                if (fwSpeed != 0xFFu) {
+                    adapter->LastConfiguredFwSpeed = fwSpeed;
+                }
+                (VOID)A222PllClientRelease2G(adapter);
+                adapter->SpeedCappedByPllPolicy = FALSE;
+            }
+
+            adapter->CurrentSpeedMbps = resp->speed;
+            A222LogInfo(
+                "SFP speed updated: %lu Mbps (speedAbility=0x%08lx modType=0x%lx fec=%u/%u)\n",
+                resp->speed,
+                resp->speedAbility,
+                resp->moduleType,
+                resp->activeFec,
+                resp->fecAbility
+            );
+
+            NTSTATUS shaperStatus = A222ConfigurePortShaper(adapter, resp->speed);
+            if (!NT_SUCCESS(shaperStatus)) {
+                A222LogError("Failed to update port shaper for %lu Mbps: 0x%08lx\n",
+                    resp->speed, shaperStatus);
+            }
+        } else {
+            adapter->SfpCapRetryCount = 0u;
+            if (A222PllClientHasVote(adapter)) {
+                (VOID)A222PllClientRelease2G(adapter);
+            }
+        }
+    } else {
+        adapter->SfpCapRetryCount = 0u;
     }
 
     return STATUS_SUCCESS;
@@ -2029,6 +2496,7 @@ static __declspec(noinline) VOID A222LogSfpSummaryLocked(
     }
 
     if (sfp.DdmValid) {
+#if DBG
         const char *tempSign = (sfp.TempMilliC < 0) ? "-" : "";
         ULONG absTemp = (ULONG)((sfp.TempMilliC < 0) ? -sfp.TempMilliC : sfp.TempMilliC);
         A222LogInfo(
@@ -2051,6 +2519,7 @@ static __declspec(noinline) VOID A222LogSfpSummaryLocked(
             sfp.RxPowerTenthUw / 10u,
             sfp.RxPowerTenthUw % 10u
         );
+#endif
     } else if (sfp.WavelengthNm > 0u) {
         A222LogInfo(
             "SFP module: %s %s rev=%s SN=%s %uMb/s %unm (no internal-cal SFF-8472 DDM)\n",
@@ -2083,7 +2552,11 @@ NTSTATUS A222InitHardwarePf(
 
     NTSTATUS status = STATUS_SUCCESS;
 
-    ULONG initialSpeed = A222FwSpeedToMbps(adapter->Config.DefaultSpeed);
+    BYTE clampedDefaultFw = A222ClampFwSpeedToAbility(
+        adapter->Config.DefaultSpeed,
+        adapter->Config.SpeedAbility
+    );
+    ULONG initialSpeed = A222FwSpeedToMbps(clampedDefaultFw);
     if (initialSpeed == 0u) {
         initialSpeed = 1000u;
     }
@@ -2092,6 +2565,7 @@ NTSTATUS A222InitHardwarePf(
     adapter->TxPauseEnabled = adapter->RegistryConfigRead ? adapter->ConfiguredTxPause : TRUE;
     adapter->RxPauseEnabled = adapter->RegistryConfigRead ? adapter->ConfiguredRxPause : TRUE;
     adapter->SupportSfpQuery = (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER) ? TRUE : FALSE;
+    adapter->SupportFecConfig = (adapter->Config.MediaType == A222_MEDIA_TYPE_FIBER) ? TRUE : FALSE;
     adapter->SfpInfoLogged = FALSE;
     adapter->LinkUp = FALSE;
     adapter->MacEnabled = FALSE;
@@ -3011,6 +3485,7 @@ static VOID EvtLinkMonitorTimer(
         A222LogSfpSummaryLocked(adapter);
     } else if (!linkUp) {
         adapter->SfpInfoLogged = FALSE;
+        adapter->Pll25GAcquireRetryCount = 0u;
     }
 
     BOOLEAN fullDuplex = adapter->FullDuplex;
@@ -3444,6 +3919,7 @@ NTSTATUS A222SuspendHardware(
         if (adapter->MacEnabled) {
             (VOID)A222SetMacMode(adapter, FALSE);
         }
+        A222DropMacSpeedForTeardownLocked(adapter);
         if (!isFinalPowerDown) {
             NTSTATUS rstStatus = TriggerPfFuncResetSync(adapter);
             if (!NT_SUCCESS(rstStatus)) {
@@ -3453,6 +3929,9 @@ NTSTATUS A222SuspendHardware(
     }
 
     SetCommandQueueDisabled(adapter, TRUE);
+
+    // Tear-down ordering: release 2G vote AFTER MAC is disabled and <=10G.
+    (VOID)A222PllClientRelease2G(adapter);
 
     if (!isFinalPowerDown) {
         LARGE_INTEGER syncDelay;
@@ -3540,6 +4019,10 @@ NTSTATUS A222ResumeHardware(
     }
 
     // Full PF HW rebuild (uses adapter->MtuSize, programs TSO 0x0C01, MAC, buffers, VLAN, TM, PHY).
+    adapter->LastConfiguredFwSpeed = 0xFFu;
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    adapter->SfpCapRetryCount = 0u;
     status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
         A222LogError("A222ResumeHardware: A222InitHardwarePf failed: 0x%08lx\n", status);

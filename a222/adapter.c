@@ -402,8 +402,13 @@ static NTSTATUS EvtAdapterReceiveScalingSetIndirectionEntries(
 }
 
 static inline ULONG64 GetMaxSpeedBps(
-    _In_ A222_ADAPTER *adapter
+    _In_ const A222_ADAPTER *adapter
 ) {
+    // Report the NIC's full hardware capability to NetAdapterCx so dynamic
+    // 10G -> 25G promotion when a222pll arrives later never exceeds
+    // MaximumTxLinkSpeed/MaximumRxLinkSpeed. Strict 10G capping without
+    // a222pll is enforced in 0x0309, port shaper, CurrentSpeedMbps, and
+    // NetAdapterSetLinkState.
     return A222MaxSpeedBps(adapter->Config.SpeedAbility);
 }
 
@@ -428,7 +433,14 @@ VOID A222ReadRegistryConfig(
     adapter->IntModerationRate = A222_ITR_MINIMAL;
     adapter->IntGlRegVal = A222_INT_GL_50K_REG_VAL;
     adapter->ConfiguredSpeedDuplex = A222_SPEED_DUPLEX_AUTO;
+    adapter->ConfiguredFecMode = A222_REG_FEC_AUTO;
     adapter->FiberSpeedForced = FALSE;
+    adapter->Allow25GWithoutPllHelper = FALSE;
+    adapter->Pll25GCapLogged = FALSE;
+    adapter->SpeedCappedByPllPolicy = FALSE;
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    adapter->SfpCapRetryCount = 0u;
     adapter->CurrentAddress = adapter->Config.MACAddress;
     adapter->OverrideAddress = FALSE;
 
@@ -588,7 +600,7 @@ VOID A222ReadRegistryConfig(
         adapter->IntModerationRate
     );
 
-    // *SpeedDuplex (0=Auto, 1..4=10/100 H/F, 6=1G Full, 7=10G Full)
+    // *SpeedDuplex (0=Auto, 1..4=10/100 H/F, 6=1G Full, 7=10G Full, 8=25G Full)
     DECLARE_CONST_UNICODE_STRING(speedDupName, L"*SpeedDuplex");
     ULONG speedDup = A222_SPEED_DUPLEX_AUTO;
     if (NT_SUCCESS(NetConfigurationQueryUlong(
@@ -599,11 +611,34 @@ VOID A222ReadRegistryConfig(
         adapter->ConfiguredSpeedDuplex = speedDup;
     }
 
+    // FecMode (0=Auto [RS-FEC on 25G], 1=Off, 2=Base-R, 3=RS-FEC)
+    DECLARE_CONST_UNICODE_STRING(fecModeName, L"FecMode");
+    ULONG fecMode = A222_REG_FEC_AUTO;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &fecModeName,
+            &fecMode)) &&
+        fecMode <= A222_REG_FEC_RS) {
+        adapter->ConfiguredFecMode = fecMode;
+    }
+
+    // Allow25GWithoutPllHelper (0=Disabled strict 10G cap without a222pll, 1=Enabled opt-in)
+    DECLARE_CONST_UNICODE_STRING(allow25gName, L"Allow25GWithoutPllHelper");
+    ULONG allow25g = 0u;
+    if (NT_SUCCESS(NetConfigurationQueryUlong(
+            config,
+            NET_CONFIGURATION_QUERY_ULONG_NO_FLAGS,
+            &allow25gName,
+            &allow25g))) {
+        adapter->Allow25GWithoutPllHelper = (allow25g != 0u) ? TRUE : FALSE;
+    }
+
     NetConfigurationClose(config);
     adapter->RegistryConfigRead = TRUE;
 
     A222LogInfo(
-        "Registry config: MTU=%lu FlowCtrl=%lu(tx=%u rx=%u) IntMod=%u ITR=%lu(GL=0x%lx/%luus) SpeedDup=%lu 8021Q=(prio=%u vlan=%u staticVid=%u) MacOverride=%u\n",
+        "Registry config: MTU=%lu FlowCtrl=%lu(tx=%u rx=%u) IntMod=%u ITR=%lu(GL=0x%lx/%luus) SpeedDup=%lu FecMode=%lu Allow25GNoPll=%u 8021Q=(prio=%u vlan=%u staticVid=%u) MacOverride=%u\n",
         adapter->MtuSize,
         adapter->ConfiguredFlowControl,
         adapter->ConfiguredTxPause ? 1u : 0u,
@@ -613,6 +648,8 @@ VOID A222ReadRegistryConfig(
         adapter->IntGlRegVal,
         adapter->IntGlRegVal * 2u,
         adapter->ConfiguredSpeedDuplex,
+        adapter->ConfiguredFecMode,
+        adapter->Allow25GWithoutPllHelper ? 1u : 0u,
         adapter->PriorityTaggingEnabled ? 1u : 0u,
         adapter->VlanTaggingEnabled ? 1u : 0u,
         adapter->StaticVlanId,

@@ -2,6 +2,7 @@
 
 #include "a222_magics.h"
 #include "command.h"
+#include "pll_client.h"
 #include "ring.h"
 
 typedef struct _A222Capability
@@ -49,6 +50,7 @@ typedef struct _A222_ADAPTER
     BYTE MACId;
     BOOLEAN DcbSupported;
     BOOLEAN SupportSfpQuery;
+    BOOLEAN SupportFecConfig;
     BOOLEAN SupportCopperPhy;
     BYTE PhyAddress;
     BOOLEAN LinkUp;
@@ -137,7 +139,18 @@ typedef struct _A222_ADAPTER
     ULONG IntModerationRate;
     ULONG IntGlRegVal;
     ULONG ConfiguredSpeedDuplex;
+    ULONG ConfiguredFecMode;
     BOOLEAN FiberSpeedForced;
+    BOOLEAN Allow25GWithoutPllHelper;
+    BOOLEAN Pll25GCapLogged;
+    BOOLEAN SpeedCappedByPllPolicy;
+    BOOLEAN Pll25GAcquireDenied;
+    ULONG Pll25GAcquireRetryCount;
+    ULONG SfpCapRetryCount;
+    BYTE LastConfiguredFwSpeed;
+
+    // Optional a222pll helper client for Hi1620 NIC_PLL1 1G/2G switching
+    A222_PLL_CLIENT PllClient;
 
     // Cached SFP active info (0x7104)
     ULONG SfpActiveSpeed;

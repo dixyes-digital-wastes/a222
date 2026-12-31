@@ -1,12 +1,13 @@
 #include "precomp.h"
 
-#include <initguid.h>
-#include "../include/a222_ioctl.h"
 #include "adapter.h"
 #include "device.h"
 #include "hw_init.h"
 #include "ioctl.h"
 #include "trace.h"
+
+#include <initguid.h>
+#include "a222_ioctl.h"
 
 C_ASSERT(A222_DIAG_MAX_MAC_STATS == A222_MAC_STATS_MAX_NUM_V2);
 C_ASSERT(A222_DIAG_MAX_QUEUES == A222_MAX_QUEUES);
@@ -17,7 +18,113 @@ C_ASSERT(sizeof(A222_DIAG_SFP_EEPROM) == 672);
 #define A222_DIAG_STATS_MIN_REFRESH_100NS  2500000ULL  // 250 ms
 #define A222_DIAG_SFP_CACHE_TTL_100NS     10000000ULL  // 1000 ms
 
+static EVT_WDFDEVICE_WDM_IRP_PREPROCESS EvtDiagPreprocessCreate;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtDiagIoDeviceControl;
+
+static BOOLEAN A222IsDiagFileName(
+    _In_opt_ const UNICODE_STRING *fileName
+) {
+    if (fileName == NULL || fileName->Buffer == NULL) {
+        return FALSE;
+    }
+
+    USHORT chars = (USHORT)(fileName->Length / sizeof(WCHAR));
+    const WCHAR *buf = fileName->Buffer;
+    while (chars > 0u && buf[0] == L'\\') {
+        buf++;
+        chars--;
+    }
+    if (chars < 4u) {
+        return FALSE;
+    }
+
+    if ((buf[0] != L'd' && buf[0] != L'D') ||
+        (buf[1] != L'i' && buf[1] != L'I') ||
+        (buf[2] != L'a' && buf[2] != L'A') ||
+        (buf[3] != L'g' && buf[3] != L'G')) {
+        return FALSE;
+    }
+    return (chars == 4u || buf[4] == L'\\') ? TRUE : FALSE;
+}
+
+_Use_decl_annotations_
+static NTSTATUS EvtDiagPreprocessCreate(
+    WDFDEVICE device,
+    PIRP irp
+) {
+    PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
+    if (irp->RequestorMode != KernelMode &&
+        irpSp != NULL &&
+        irpSp->FileObject != NULL &&
+        (A222IsDiagFileName(&irpSp->FileObject->FileName) ||
+         (irpSp->FileObject->RelatedFileObject != NULL &&
+          A222IsDiagFileName(&irpSp->FileObject->RelatedFileObject->FileName)))) {
+        BOOLEAN isAdmin = FALSE;
+        PIO_SECURITY_CONTEXT secCtx = irpSp->Parameters.Create.SecurityContext;
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            secCtx != NULL &&
+            secCtx->AccessState != NULL) {
+            PSECURITY_SUBJECT_CONTEXT subjCtx = &secCtx->AccessState->SubjectSecurityContext;
+            SeLockSubjectContext(subjCtx);
+            PACCESS_TOKEN token = SeQuerySubjectContextToken(subjCtx);
+            if (token != NULL && SeTokenIsAdmin(token)) {
+                isAdmin = TRUE;
+            }
+            SeUnlockSubjectContext(subjCtx);
+        }
+
+        if (!isAdmin) {
+            A222LogError("Unauthorized non-admin open on \\diag rejected\n");
+            irp->IoStatus.Status = STATUS_ACCESS_DENIED;
+            irp->IoStatus.Information = 0;
+            IoCompleteRequest(irp, IO_NO_INCREMENT);
+            return STATUS_ACCESS_DENIED;
+        }
+    }
+
+    IoSkipCurrentIrpStackLocation(irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(device, irp);
+}
+
+_Use_decl_annotations_
+NTSTATUS A222InitDiagSecurity(
+    PWDFDEVICE_INIT deviceInit
+) {
+    // Enforce device-level SDDL (a222.inx [HNS3.HW.AddReg]) on all relative/
+    // reference-string opens (such as \diag), and verify admin credentials at
+    // IRP_MJ_CREATE time before any handle is issued.
+    WdfDeviceInitSetCharacteristics(deviceInit, FILE_DEVICE_SECURE_OPEN, TRUE);
+    return WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        deviceInit,
+        EvtDiagPreprocessCreate,
+        IRP_MJ_CREATE,
+        NULL,
+        0u
+    );
+}
+
+static BOOLEAN A222DiagIsCallerAuthorized(
+    _In_ WDFREQUEST request
+) {
+    if (WdfRequestGetRequestorMode(request) == KernelMode) {
+        return TRUE;
+    }
+
+    PIRP irp = WdfRequestWdmGetIrp(request);
+    PETHREAD reqThread = (irp != NULL) ? irp->Tail.Overlay.Thread : NULL;
+    if (reqThread == NULL) {
+        return FALSE;
+    }
+
+    SECURITY_SUBJECT_CONTEXT subjectContext;
+    SeCaptureSubjectContextEx(reqThread, IoThreadToProcess(reqThread), &subjectContext);
+    SeLockSubjectContext(&subjectContext);
+    PACCESS_TOKEN token = SeQuerySubjectContextToken(&subjectContext);
+    BOOLEAN isAdmin = (token != NULL) ? SeTokenIsAdmin(token) : FALSE;
+    SeUnlockSubjectContext(&subjectContext);
+    SeReleaseSubjectContext(&subjectContext);
+    return isAdmin;
+}
 
 static NTSTATUS HandleGetInfo(
     _In_ A222_ADAPTER *adapter,
@@ -267,6 +374,11 @@ static VOID EvtDiagIoDeviceControl(
     WDFDEVICE device = WdfIoQueueGetDevice(queue);
     A222_DEVICE *devCtx = A222GetDeviceContext(device);
     A222_ADAPTER *adapter = (devCtx != NULL) ? devCtx->Adapter : NULL;
+
+    if (!A222DiagIsCallerAuthorized(request)) {
+        WdfRequestComplete(request, STATUS_ACCESS_DENIED);
+        return;
+    }
 
     if (adapter == NULL) {
         WdfRequestComplete(request, STATUS_DEVICE_NOT_READY);

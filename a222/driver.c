@@ -108,6 +108,16 @@ static NTSTATUS EvtDriverDeviceAdd(
         WdfDeviceInitSetPnpPowerEventCallbacks(deviceInit, &pnpPowerCallbacks);
     }
 
+    status = A222InitDiagSecurity(deviceInit);
+    if (!NT_SUCCESS(status)) {
+        TraceError(
+            TraceLoggingPointer(deviceInit, "DeviceInit"),
+            TraceLoggingString("Failed to initialize diag create security", "Error"),
+            TraceLoggingNTStatus(status, "Status")
+        );
+        goto out;
+    }
+
     // if_re里注释掉了，不知道为啥
     // {
     //     // Setup Power Policy callbacks

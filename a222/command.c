@@ -411,12 +411,14 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
         }
 
         if (!commandDone) {
+#if DBG
             ULONG head = (adapter->ConfRegBase != NULL)
                 ? A222ReadReg(adapter, A222_CSQ_HEAD_REG) : 0u;
             A222LogError(
                 "CSQ passive timeout: opcode=0x%04x count=%u head=%lu tail=%u timeout=%lu ms\n",
                 reqOpcode, cmdCount, head, newNextToUse, msTimeout
             );
+#endif
             return STATUS_TIMEOUT;
         }
     }
@@ -454,11 +456,13 @@ NTSTATUS ExecuteCommandsPassiveSyncEx(
         if (allowNotSupported && fwRet == A222_CMD_RET_NOT_SUPPORTED) {
             return STATUS_SUCCESS;
         }
+#if DBG
         USHORT errOpcode = (errIdx < cmdCount) ? cmdDesc[errIdx].opcode : reqOpcode;
         A222LogError(
             "CSQ passive firmware error: opcode=0x%04x idx=%u/%u ret=0x%04x\n",
             errOpcode, errIdx, cmdCount, fwRet
         );
+#endif
         status = STATUS_DEVICE_PROTOCOL_ERROR;
     }
     return status;
@@ -921,12 +925,14 @@ NTSTATUS TriggerPfFuncResetSync(
     }
 
     if (!commandDone) {
+#if DBG
         ULONG head = A222ReadReg(adapter, A222_CSQ_HEAD_REG);
         A222LogError(
             "TriggerPfFuncResetSync CSQ timeout: head=%lu tail=%u (1000ms)\n",
             head,
             newNextToUse
         );
+#endif
         return STATUS_TIMEOUT;
     }
 

@@ -6,6 +6,7 @@
 #include "trace.h"
 #include "interrupt.h"
 #include "hw_init.h"
+#include "pll_client.h"
 #include "queue.h"
 #include "ring.h"
 #include "a222_magics.h"
@@ -622,8 +623,33 @@ static NTSTATUS InitializeHardware(
     // are programmed in one pass and preserved across D3->D0 resume.
     A222ReadRegistryConfig(adapter);
 
+    adapter->LastConfiguredFwSpeed = 0xFFu;
+    adapter->Pll25GCapLogged = FALSE;
+    adapter->SpeedCappedByPllPolicy = FALSE;
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    adapter->SfpCapRetryCount = 0u;
+
+    // Discover optional a222pll helper driver before PF HW init so 25G policy is
+    // enforced prior to the first 0x0309 speed command and NetAdapter capability report.
+    (VOID)A222PllClientInit(adapter);
+    if ((adapter->Config.SpeedAbility & A222_MAC_SPEED_25G_BIT) != 0u &&
+        adapter->Config.MediaType != A222_MEDIA_TYPE_COPPER &&
+        !A222PllClientIsConnected(adapter)) {
+        if (!adapter->Allow25GWithoutPllHelper) {
+            A222LogInfo("a222pll not found; capping max speed below 25G\n");
+            adapter->Pll25GCapLogged = TRUE;
+        } else {
+            A222LogInfo(
+                "WARNING: a222pll not found with Allow25GWithoutPllHelper=1; relying on BIOS NIC_PLL1=2000 MHz for 25G\n"
+            );
+        }
+    }
+
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
     status = A222InitHardwarePf(adapter);
     if (!NT_SUCCESS(status)) {
+        KeReleaseMutex(&adapter->MacStateLock, FALSE);
         A222LogError("A222InitHardwarePf failed: 0x%08lx\n", status);
         TraceError(
             TraceLoggingPointer(adapter, "Adapter"),
@@ -636,6 +662,14 @@ static NTSTATUS InitializeHardware(
     adapter->HardwareInitialized = TRUE;
     adapter->Suspended = FALSE;
     adapter->InD0 = TRUE;
+    BOOLEAN needDeferredPllPromote = adapter->SpeedCappedByPllPolicy;
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+    // If a222pll arrived while HardwareInitialized was still FALSE, re-run
+    // promotion now so a 25G-only peer is never stuck capped below 25G.
+    if (needDeferredPllPromote && A222PllClientIsConnected(adapter)) {
+        A222OnPllHelperArrived(adapter);
+    }
 
     A222EnableMiscVector(adapter, TRUE);
 
@@ -704,12 +738,17 @@ static NTSTATUS ReleaseHardware(
     if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
         if (!adapter->Suspended && InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
             (VOID)A222SetMacMode(adapter, FALSE);
+            A222DropMacSpeedForTeardownLocked(adapter);
         }
         StopCommandQueue(adapter);
     } else if (adapter->ConfRegBase != NULL) {
         StopCommandQueue(adapter);
     }
     KeReleaseMutex(&adapter->MacStateLock, FALSE);
+
+    // Tear-down ordering: release 2G vote and disconnect from a222pll AFTER MAC is stopped / <=10G.
+    (VOID)A222PllClientRelease2G(adapter);
+    A222PllClientCleanup(adapter);
 
     // Flush and delete async RX pool reaper, then wait for all driver-managed RX
     // buffer pools to be freed at PASSIVE_LEVEL before deleting DmaEnabler.
@@ -767,7 +806,15 @@ static NTSTATUS ReleaseHardware(
     adapter->HwGroEnabled = FALSE;
     adapter->RegistryConfigRead = FALSE;
     adapter->OverrideAddress = FALSE;
+    adapter->ConfiguredFecMode = A222_REG_FEC_AUTO;
     adapter->FiberSpeedForced = FALSE;
+    adapter->Allow25GWithoutPllHelper = FALSE;
+    adapter->Pll25GCapLogged = FALSE;
+    adapter->SpeedCappedByPllPolicy = FALSE;
+    adapter->Pll25GAcquireDenied = FALSE;
+    adapter->Pll25GAcquireRetryCount = 0u;
+    adapter->SfpCapRetryCount = 0u;
+    adapter->LastConfiguredFwSpeed = 0xFFu;
     adapter->SfpActiveSpeed = 0u;
     adapter->SfpSpeedAbility = 0u;
     adapter->SfpModuleType = 0u;

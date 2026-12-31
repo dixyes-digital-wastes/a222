@@ -49,3 +49,7 @@ NTSTATUS A222ReadSfpEepromLocked(
     _Out_ BOOLEAN *present,
     _Out_ USHORT *outLen
 );
+
+VOID A222DropMacSpeedForTeardownLocked(_In_ A222_ADAPTER *adapter);
+VOID A222OnPllHelperArrived(_In_ A222_ADAPTER *adapter);
+VOID A222OnPllHelperRemoving(_In_ A222_ADAPTER *adapter);

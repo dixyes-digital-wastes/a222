@@ -19,7 +19,7 @@ all: test
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
-$(PROTO_NATIVE_BIN): test_proto.c test_framework.h ../a222/a222_proto.h | $(BUILD_DIR)
+$(PROTO_NATIVE_BIN): test_proto.c test_framework.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -I../a222 -I../include -o $@ test_proto.c
 
 $(PLL_NATIVE_BIN): test_pll.c test_framework.h ../a222pll/a222pll_logic.h | $(BUILD_DIR)
@@ -29,7 +29,7 @@ test: $(PROTO_NATIVE_BIN) $(PLL_NATIVE_BIN)
 	./$(PROTO_NATIVE_BIN)
 	./$(PLL_NATIVE_BIN)
 
-$(PROTO_ARM64_BIN): test_proto.c test_framework.h ../a222/a222_proto.h | $(BUILD_DIR)
+$(PROTO_ARM64_BIN): test_proto.c test_framework.h ../a222/a222_proto.h ../include/a222_sfp.h | $(BUILD_DIR)
 	$(ARM64_CC) $(CFLAGS) -I../a222 -I../include -static -o $@ test_proto.c
 
 $(PLL_ARM64_BIN): test_pll.c test_framework.h ../a222pll/a222pll_logic.h | $(BUILD_DIR)

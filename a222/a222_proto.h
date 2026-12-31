@@ -5,6 +5,8 @@
 /* WDK kernel mode provides fixed-width types and Rtl* memory helpers via <ntddk.h>;
  * avoid MSVC user-mode <stdint.h>/<stdbool.h> which pull in vcruntime.h and conflict
  * with km/crt/crtdefs.h. */
+#ifndef A222_BOOL_DEFINED
+#define A222_BOOL_DEFINED
 typedef UINT8   uint8_t;
 typedef UINT16  uint16_t;
 typedef UINT32  uint32_t;
@@ -16,27 +18,22 @@ typedef uint8_t A222Bool;
 #define A222_FALSE ((A222Bool)0u)
 #define A222_MEMCPY(dst, src, len) RtlCopyMemory((dst), (src), (len))
 #define A222_MEMZERO(dst, len)     RtlZeroMemory((dst), (len))
+#endif
 #else
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#ifndef A222_BOOL_DEFINED
+#define A222_BOOL_DEFINED
 typedef uint8_t A222Bool;
 #define A222_TRUE  ((A222Bool)1u)
 #define A222_FALSE ((A222Bool)0u)
 #define A222_MEMCPY(dst, src, len) memcpy((dst), (src), (len))
 #define A222_MEMZERO(dst, len)     memset((dst), 0, (len))
 #endif
-
-#if defined(__cplusplus)
-#define A222_STATIC_ASSERT(cond, msg) static_assert((cond), msg)
-#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-#define A222_STATIC_ASSERT(cond, msg) _Static_assert((cond), msg)
-#else
-#define A222_STATIC_ASSERT_JOIN2(a, b) a##b
-#define A222_STATIC_ASSERT_JOIN(a, b) A222_STATIC_ASSERT_JOIN2(a, b)
-#define A222_STATIC_ASSERT(cond, msg) \
-    typedef char A222_STATIC_ASSERT_JOIN(A222StaticAssertLine, __LINE__)[(cond) ? 1 : -1]
 #endif
+
+#include "a222_sfp.h"
 
 #ifndef A222_CMQ_DESC_NUM
 #define A222_CMQ_DESC_NUM 1024
@@ -401,6 +398,168 @@ static inline uint8_t A222MbpsToFwSpeed(uint32_t mbps) {
 
 static inline uint8_t A222EncodeSpeedDupByte(uint8_t fwSpeed, A222Bool fullDuplex) {
     return (uint8_t)((fwSpeed & 0x3Fu) | (fullDuplex ? 0x80u : 0x00u));
+}
+
+#ifndef A222_FW_SPEED_1G
+#define A222_FW_SPEED_1G    0u
+#endif
+#ifndef A222_FW_SPEED_10G
+#define A222_FW_SPEED_10G   1u
+#endif
+#ifndef A222_FW_SPEED_25G
+#define A222_FW_SPEED_25G   2u
+#endif
+#ifndef A222_FW_SPEED_40G
+#define A222_FW_SPEED_40G   3u
+#endif
+#ifndef A222_FW_SPEED_50G
+#define A222_FW_SPEED_50G   4u
+#endif
+#ifndef A222_FW_SPEED_100G
+#define A222_FW_SPEED_100G  5u
+#endif
+#ifndef A222_FW_SPEED_10M
+#define A222_FW_SPEED_10M   6u
+#endif
+#ifndef A222_FW_SPEED_100M
+#define A222_FW_SPEED_100M  7u
+#endif
+#ifndef A222_FW_SPEED_200G
+#define A222_FW_SPEED_200G  8u
+#endif
+
+#ifndef A222_FEC_AUTO_BIT
+#define A222_FEC_AUTO_BIT   0x01u
+#endif
+#ifndef A222_FEC_MODE_OFF
+#define A222_FEC_MODE_OFF   0x00u
+#endif
+#ifndef A222_FEC_MODE_BASER
+#define A222_FEC_MODE_BASER 0x02u
+#endif
+#ifndef A222_FEC_MODE_RS
+#define A222_FEC_MODE_RS    0x04u
+#endif
+
+#ifndef A222_REG_FEC_AUTO
+#define A222_REG_FEC_AUTO   0u
+#endif
+#ifndef A222_REG_FEC_OFF
+#define A222_REG_FEC_OFF    1u
+#endif
+#ifndef A222_REG_FEC_BASER
+#define A222_REG_FEC_BASER  2u
+#endif
+#ifndef A222_REG_FEC_RS
+#define A222_REG_FEC_RS     3u
+#endif
+
+static inline uint16_t A222FwSpeedAbilityMask(uint8_t fwSpeed) {
+    switch (fwSpeed) {
+    case A222_FW_SPEED_1G:   return (uint16_t)A222_MAC_SPEED_1G_BIT;
+    case A222_FW_SPEED_10G:  return (uint16_t)A222_MAC_SPEED_10G_BIT;
+    case A222_FW_SPEED_25G:  return (uint16_t)A222_MAC_SPEED_25G_BIT;
+    case A222_FW_SPEED_40G:  return (uint16_t)A222_MAC_SPEED_40G_BIT;
+    case A222_FW_SPEED_50G:  return (uint16_t)(A222_MAC_SPEED_50G_R2_BIT | A222_MAC_SPEED_50G_R1_BIT);
+    case A222_FW_SPEED_100G: return (uint16_t)(A222_MAC_SPEED_100G_R4_BIT | A222_MAC_SPEED_100G_R2_BIT);
+    case A222_FW_SPEED_10M:  return (uint16_t)A222_MAC_SPEED_10M_BIT;
+    case A222_FW_SPEED_100M: return (uint16_t)A222_MAC_SPEED_100M_BIT;
+    case A222_FW_SPEED_200G: return (uint16_t)(A222_MAC_SPEED_200G_R4_BIT | A222_MAC_SPEED_200G_R4_EXT_BIT);
+    default:                 return 0u;
+    }
+}
+
+/* Clamp a firmware speed code (e.g. Config.DefaultSpeed) to the port's
+ * SpeedAbility bitmask. Returns fwSpeed if supported, else the highest
+ * supported speed in speedAbility, falling back to A222_FW_SPEED_1G when
+ * speedAbility is 0 or contains no recognized speed bits. */
+static inline uint8_t A222ClampFwSpeedToAbility(
+    uint8_t fwSpeed,
+    uint16_t speedAbility
+) {
+    uint32_t mask = (uint32_t)speedAbility;
+
+    if ((mask & (uint32_t)A222FwSpeedAbilityMask(fwSpeed)) != 0u) {
+        return fwSpeed;
+    }
+    if ((mask & ((uint32_t)A222_MAC_SPEED_200G_R4_BIT | (uint32_t)A222_MAC_SPEED_200G_R4_EXT_BIT)) != 0u) {
+        return A222_FW_SPEED_200G;
+    }
+    if ((mask & ((uint32_t)A222_MAC_SPEED_100G_R4_BIT | (uint32_t)A222_MAC_SPEED_100G_R2_BIT)) != 0u) {
+        return A222_FW_SPEED_100G;
+    }
+    if ((mask & ((uint32_t)A222_MAC_SPEED_50G_R2_BIT | (uint32_t)A222_MAC_SPEED_50G_R1_BIT)) != 0u) {
+        return A222_FW_SPEED_50G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_40G_BIT) != 0u) {
+        return A222_FW_SPEED_40G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_25G_BIT) != 0u) {
+        return A222_FW_SPEED_25G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_10G_BIT) != 0u) {
+        return A222_FW_SPEED_10G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_1G_BIT) != 0u) {
+        return A222_FW_SPEED_1G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_100M_BIT) != 0u) {
+        return A222_FW_SPEED_100M;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_10M_BIT) != 0u) {
+        return A222_FW_SPEED_10M;
+    }
+    return A222_FW_SPEED_1G;
+}
+
+/* Return the highest supported firmware speed <= 10G in speedAbility,
+ * falling back to A222_FW_SPEED_10G only if 10G is supported or
+ * A222_FW_SPEED_1G otherwise. */
+static inline uint8_t A222CapFwSpeedBelow25G(uint16_t speedAbility) {
+    uint32_t mask = (uint32_t)speedAbility;
+
+    if ((mask & (uint32_t)A222_MAC_SPEED_10G_BIT) != 0u) {
+        return A222_FW_SPEED_10G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_1G_BIT) != 0u) {
+        return A222_FW_SPEED_1G;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_100M_BIT) != 0u) {
+        return A222_FW_SPEED_100M;
+    }
+    if ((mask & (uint32_t)A222_MAC_SPEED_10M_BIT) != 0u) {
+        return A222_FW_SPEED_10M;
+    }
+    return A222_FW_SPEED_1G;
+}
+
+/* Resolve registry FecMode (0=Auto, 1=Off, 2=Base-R, 3=RS-FEC) to the 0x031A
+ * firmware FEC mode byte for the target link speed:
+ *   - AUTO:  RS-FEC on 25G, OFF on <=10G
+ *   - OFF:   OFF
+ *   - RS:    RS-FEC on 25G, OFF on <=10G
+ *   - BASER: Base-R on 10G/25G, OFF on 1G (or any speed other than 10G/25G) */
+static inline uint8_t A222ResolveFecModeForSpeed(
+    uint32_t regFecMode,
+    uint8_t fwSpeed
+) {
+    switch (regFecMode) {
+    case A222_REG_FEC_OFF:
+        return (uint8_t)A222_FEC_MODE_OFF;
+    case A222_REG_FEC_BASER:
+        return (fwSpeed == A222_FW_SPEED_10G || fwSpeed == A222_FW_SPEED_25G)
+            ? (uint8_t)A222_FEC_MODE_BASER
+            : (uint8_t)A222_FEC_MODE_OFF;
+    case A222_REG_FEC_RS:
+        return (fwSpeed == A222_FW_SPEED_25G)
+            ? (uint8_t)A222_FEC_MODE_RS
+            : (uint8_t)A222_FEC_MODE_OFF;
+    case A222_REG_FEC_AUTO:
+    default:
+        return (fwSpeed == A222_FW_SPEED_25G)
+            ? (uint8_t)A222_FEC_MODE_RS
+            : (uint8_t)A222_FEC_MODE_OFF;
+    }
 }
 
 /* ---------- Packet buffer partitioning & waterline planner ---------- */
@@ -1742,6 +1901,7 @@ static inline void A222RxGroDecode(
 #define A222_SPEED_DUPLEX_100M_FULL  4u
 #define A222_SPEED_DUPLEX_1G_FULL    6u
 #define A222_SPEED_DUPLEX_10G_FULL   7u
+#define A222_SPEED_DUPLEX_25G_FULL   8u
 
 #define A222_MEDIA_FIBER  1u
 #define A222_MEDIA_COPPER 2u
@@ -1761,7 +1921,6 @@ static inline void A222RxGroDecode(
 #define A222_SFP_BD0_DATA_LEN     20u
 #define A222_SFP_BDX_DATA_LEN     24u
 #define A222_SFP_MAX_CHUNK_LEN    140u
-#define A222_SFP_EEPROM_MAX_LEN   640u
 
 static inline A222Bool A222MacAddrIsValidUnicast(const uint8_t mac[6]) {
     uint8_t allOr;
@@ -1881,6 +2040,15 @@ static inline void A222SpeedDuplexResolve(
             out->FullDuplex = A222_TRUE;
             out->SpeedMbps = 10000u;
             out->FwSpeed = 1u;
+            return;
+        }
+        if (speedDuplexCfg == A222_SPEED_DUPLEX_25G_FULL &&
+            (mask & (uint32_t)A222_MAC_SPEED_25G_BIT) != 0u) {
+            out->Autoneg = A222_FALSE;
+            out->Forced = A222_TRUE;
+            out->FullDuplex = A222_TRUE;
+            out->SpeedMbps = 25000u;
+            out->FwSpeed = 2u;
             return;
         }
         out->Valid = A222_FALSE;
@@ -2075,16 +2243,6 @@ static inline uint16_t A222MacStatsUnpackAccumulate(
     return idx;
 }
 
-static inline uint16_t A222SfpEepromExpectedLen(uint8_t idByte) {
-    if (idByte == 0x03u) {
-        return 512u; /* SFF-8472 SFP/SFP+/SFP28: A0h (256B) + A2h (256B) */
-    }
-    if (idByte == 0x0Cu || idByte == 0x0Du || idByte == 0x11u) {
-        return 640u; /* SFF-8436/8636 QSFP/QSFP28 */
-    }
-    return 256u;
-}
-
 static inline uint16_t A222SfpEepromUnpackChunk(
     const A222ProtoCmdDesc descs[A222_SFP_CMD_DESC_NUM],
     uint8_t *dst,
@@ -2118,119 +2276,6 @@ static inline uint16_t A222SfpEepromUnpackChunk(
     }
 
     return copied;
-}
-
-typedef struct A222SfpParsed {
-    uint8_t Identifier;
-    uint8_t Connector;
-    uint32_t NominalBitrateMbps;
-    uint16_t WavelengthNm;
-    uint8_t VendorOui[3];
-    char VendorName[17];
-    char PartNumber[17];
-    char VendorRev[5];
-    char SerialNumber[17];
-    char DateCode[9];
-    uint8_t DiagMonType;
-    uint8_t Sff8472Rev;
-    A222Bool DdmValid;
-    A222Bool DdmExtCal;
-    int32_t TempMilliC;       /* signed milli-Celsius */
-    uint32_t VccUv;           /* micro-Volts */
-    uint32_t TxBiasUa;        /* micro-Amperes */
-    uint32_t TxPowerTenthUw;  /* 0.1 micro-Watt units */
-    uint32_t RxPowerTenthUw;  /* 0.1 micro-Watt units */
-    uint8_t StatusCtrl;       /* A2h+110 (bit2=TX_FAULT, bit1=RX_LOS) */
-    uint16_t AlarmFlags;      /* A2h+112..113 */
-    uint16_t WarningFlags;    /* A2h+116..117 */
-} A222SfpParsed;
-
-static inline void A222CopyTrimmedAscii(
-    char *dst,
-    const uint8_t *src,
-    uint16_t len
-) {
-    uint16_t end = len;
-    uint16_t idx;
-
-    while (end > 0u && (src[end - 1u] == ' ' || src[end - 1u] == '\0')) {
-        end--;
-    }
-    for (idx = 0u; idx < end; idx++) {
-        uint8_t ch = src[idx];
-        dst[idx] = (ch >= 0x20u && ch <= 0x7Eu) ? (char)ch : '?';
-    }
-    dst[end] = '\0';
-}
-
-static inline uint16_t A222ReadBe16(const uint8_t *p) {
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static inline A222Bool A222SfpParseSff8472(
-    const uint8_t *eeprom,
-    uint16_t len,
-    A222SfpParsed *out
-) {
-    if (eeprom == NULL || out == NULL || len < 96u) {
-        return A222_FALSE;
-    }
-
-    A222_MEMZERO(out, sizeof(*out));
-    out->Identifier = eeprom[0];
-    out->Connector = eeprom[2];
-    if (eeprom[12] == 0xFFu && eeprom[66] != 0u) {
-        out->NominalBitrateMbps = (uint32_t)eeprom[66] * 250u;
-    } else {
-        out->NominalBitrateMbps = (uint32_t)eeprom[12] * 100u;
-    }
-    /* SFF-8472: bytes 60..61 hold optical wavelength only for optical modules;
-     * for passive/active copper DACs (byte 8 bits[3:2] or connector 0x21) they
-     * hold cable compliance bits instead. */
-    if ((eeprom[8] & 0x0Cu) != 0u || eeprom[2] == 0x21u) {
-        out->WavelengthNm = 0u;
-    } else {
-        out->WavelengthNm = A222ReadBe16(&eeprom[60]);
-    }
-    out->VendorOui[0] = eeprom[37];
-    out->VendorOui[1] = eeprom[38];
-    out->VendorOui[2] = eeprom[39];
-    A222CopyTrimmedAscii(out->VendorName, &eeprom[20], 16u);
-    A222CopyTrimmedAscii(out->PartNumber, &eeprom[40], 16u);
-    A222CopyTrimmedAscii(out->VendorRev, &eeprom[56], 4u);
-    A222CopyTrimmedAscii(out->SerialNumber, &eeprom[68], 16u);
-    A222CopyTrimmedAscii(out->DateCode, &eeprom[84], 8u);
-    out->DiagMonType = eeprom[92];
-    out->Sff8472Rev = eeprom[94];
-
-    /* A2h DDM page (offsets 256..511): valid when bit 6 (DDM impl) is set,
-     * bit 5 (internally calibrated) is set, bit 2 (address-change required)
-     * is clear, and buffer covers A2h+118. Externally calibrated-only modules
-     * store raw ADC counts requiring A2h+56..91 polynomials. */
-    out->DdmExtCal = ((out->DiagMonType & 0x10u) != 0u) ? A222_TRUE : A222_FALSE;
-    if (out->Identifier == 0x03u &&
-        len >= 374u &&
-        (out->DiagMonType & 0x40u) != 0u &&
-        (out->DiagMonType & 0x20u) != 0u &&
-        (out->DiagMonType & 0x04u) == 0u) {
-        int16_t rawTemp = (int16_t)A222ReadBe16(&eeprom[256u + 96u]);
-        uint16_t rawVcc = A222ReadBe16(&eeprom[256u + 98u]);
-        uint16_t rawBias = A222ReadBe16(&eeprom[256u + 100u]);
-        uint16_t rawTxp = A222ReadBe16(&eeprom[256u + 102u]);
-        uint16_t rawRxp = A222ReadBe16(&eeprom[256u + 104u]);
-
-        out->DdmValid = A222_TRUE;
-        out->TempMilliC = ((int32_t)rawTemp * 1000) / 256;
-        out->VccUv = (uint32_t)rawVcc * 100u;
-        out->TxBiasUa = (uint32_t)rawBias * 2u;
-        out->TxPowerTenthUw = (uint32_t)rawTxp;
-        out->RxPowerTenthUw = (uint32_t)rawRxp;
-        out->StatusCtrl = eeprom[256u + 110u];
-        out->AlarmFlags = A222ReadBe16(&eeprom[256u + 112u]);
-        out->WarningFlags = A222ReadBe16(&eeprom[256u + 116u]);
-    }
-
-    return A222_TRUE;
 }
 
 #endif /* A222_PROTO_H */
