@@ -7,6 +7,7 @@
 #include <initguid.h>
 #include <devguid.h>
 
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -30,6 +31,7 @@ typedef BOOL (WINAPI *PFN_UPDATE_DRIVER_FOR_PNP_W)(
 );
 
 static HANDLE volatile gPllHoldStopEvent = NULL;
+static HANDLE volatile gLedStopEvent = NULL;
 
 static const char *const kMacStatNames[] = {
     "TxMacPauseFrames",
@@ -561,6 +563,164 @@ static int CmdRas(const char *path, int idx) {
             GetRasResetLevelName(evt->ResetLevel));
     }
     return 0;
+}
+
+static BOOL WINAPI LedCtrlHandler(DWORD ctrlType) {
+    switch (ctrlType) {
+    case CTRL_C_EVENT:
+    case CTRL_BREAK_EVENT:
+    case CTRL_CLOSE_EVENT: {
+        HANDLE ev = InterlockedCompareExchangePointer(
+            (PVOID volatile *)&gLedStopEvent,
+            NULL,
+            NULL
+        );
+        if (ev != NULL) {
+            SetEvent(ev);
+        }
+        return TRUE;
+    }
+    default:
+        return FALSE;
+    }
+}
+
+static int CmdLed(const char *path, int idx, unsigned long seconds) {
+    HANDLE handle = OpenDevicePath(path, GENERIC_READ | GENERIC_WRITE);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+
+    A222_DIAG_LED_REQ req;
+    memset(&req, 0, sizeof(req));
+    req.Version = A222_DIAG_VERSION;
+    req.Size = sizeof(req);
+    req.Enable = 1u;
+
+    DWORD bytes = 0u;
+    if (!DeviceIoControl(handle, IOCTL_A222_SET_LED, &req, (DWORD)sizeof(req), NULL, 0u, &bytes, NULL)) {
+        fprintf(stderr, "[%d] IOCTL_A222_SET_LED(ON) failed (err=%lu)\n", idx, GetLastError());
+        CloseHandle(handle);
+        return 1;
+    }
+
+    HANDLE stopEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (stopEvent == NULL) {
+        fprintf(stderr, "CreateEventW failed (err=%lu)\n", GetLastError());
+        req.Enable = 0u;
+        DeviceIoControl(handle, IOCTL_A222_SET_LED, &req, (DWORD)sizeof(req), NULL, 0u, &bytes, NULL);
+        CloseHandle(handle);
+        return 1;
+    }
+
+    InterlockedExchangePointer((PVOID volatile *)&gLedStopEvent, stopEvent);
+    SetConsoleCtrlHandler(LedCtrlHandler, TRUE);
+
+    if (seconds == 0ul) {
+        printf("[%d] Port LED identify ON. Press Ctrl+C to stop...\n", idx);
+        fflush(stdout);
+        WaitForSingleObject(stopEvent, INFINITE);
+    } else {
+        printf("[%d] Port LED identify ON for %lu second(s) (press Ctrl+C to stop early)...\n",
+            idx, seconds);
+        fflush(stdout);
+        unsigned long remSec = seconds;
+        while (remSec > 0ul) {
+            DWORD chunkSec = (remSec > 3600ul) ? 3600u : (DWORD)remSec;
+            DWORD waitRes = WaitForSingleObject(stopEvent, chunkSec * 1000u);
+            if (waitRes == WAIT_OBJECT_0) {
+                break;
+            }
+            remSec -= chunkSec;
+        }
+    }
+
+    SetConsoleCtrlHandler(LedCtrlHandler, FALSE);
+    {
+        HANDLE evToClose = InterlockedExchangePointer((PVOID volatile *)&gLedStopEvent, NULL);
+        if (evToClose != NULL) {
+            CloseHandle(evToClose);
+        }
+    }
+
+    req.Enable = 0u;
+    int rc = 0;
+    if (!DeviceIoControl(handle, IOCTL_A222_SET_LED, &req, (DWORD)sizeof(req), NULL, 0u, &bytes, NULL)) {
+        fprintf(stderr, "[%d] IOCTL_A222_SET_LED(OFF) failed (err=%lu)\n", idx, GetLastError());
+        rc = 1;
+    } else {
+        printf("[%d] Port LED identify OFF.\n", idx);
+    }
+
+    CloseHandle(handle);
+    return rc;
+}
+
+static int CmdSelftest(const char *path, int idx, UINT32 modeMask) {
+    static const char *const kModeNames[A222_DIAG_SELFTEST_MODE_COUNT] = {
+        "app",
+        "serdes-serial",
+        "serdes-parallel",
+        "phy"
+    };
+
+    HANDLE handle = OpenDevicePath(path, GENERIC_READ | GENERIC_WRITE);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return 1;
+    }
+
+    A222_DIAG_SELFTEST_REQ req;
+    A222_DIAG_SELFTEST_RESP resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.Version = A222_DIAG_VERSION;
+    req.Size = sizeof(req);
+    req.ModeMask = modeMask;
+
+    DWORD bytes = 0u;
+    BOOL ok = DeviceIoControl(
+        handle,
+        IOCTL_A222_RUN_SELFTEST,
+        &req,
+        (DWORD)sizeof(req),
+        &resp,
+        (DWORD)sizeof(resp),
+        &bytes,
+        NULL
+    );
+    DWORD err = ok ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(handle);
+    if (!ok || bytes < sizeof(resp)) {
+        fprintf(stderr, "[%d] IOCTL_A222_RUN_SELFTEST failed (err=%lu)\n", idx, err);
+        return 1;
+    }
+    if (resp.Version != A222_DIAG_VERSION || resp.Size != sizeof(resp)) {
+        fprintf(stderr, "[%d] IOCTL_A222_RUN_SELFTEST ABI mismatch (ver=%u size=%u)\n",
+            idx, resp.Version, resp.Size);
+        return 1;
+    }
+
+    printf("[%d] Offline Loopback Self-Test Results (tested=0x%X passed=0x%X failed=0x%X skipped=0x%X):\n",
+        idx, resp.TestedMask, resp.PassedMask, resp.FailedMask, resp.SkippedMask);
+    UINT32 reportMask = (modeMask != 0u) ? modeMask : A222_DIAG_SELFTEST_MODE_ALL;
+    for (UINT32 i = 0u; i < A222_DIAG_SELFTEST_MODE_COUNT; i++) {
+        UINT32 bit = (1u << i);
+        if ((reportMask & bit) == 0u && ((resp.TestedMask | resp.SkippedMask) & bit) == 0u) {
+            continue;
+        }
+        if ((resp.PassedMask & bit) != 0u) {
+            printf("    %-16s PASS  status=0x%08X  latency=%u us\n",
+                kModeNames[i], (unsigned int)resp.Status[i], resp.LatencyUs[i]);
+        } else if ((resp.FailedMask & bit) != 0u) {
+            printf("    %-16s FAIL  status=0x%08X  latency=%u us\n",
+                kModeNames[i], (unsigned int)resp.Status[i], resp.LatencyUs[i]);
+        } else {
+            printf("    %-16s SKIP  status=0x%08X\n",
+                kModeNames[i], (unsigned int)resp.Status[i]);
+        }
+    }
+
+    return (resp.FailedMask != 0u || resp.TestedMask == 0u) ? 1 : 0;
 }
 
 static void PrintPllState(const A222PLL_STATE *st) {
@@ -1096,6 +1256,8 @@ static void PrintUsage(void) {
     printf("  a222ctl stats [idx] [--all]\n");
     printf("  a222ctl sfp [idx] [--raw]\n");
     printf("  a222ctl ras [idx]\n");
+    printf("  a222ctl led <idx> [seconds]           (default 5s; 0 = wait until Ctrl+C)\n");
+    printf("  a222ctl selftest <idx> [all|app|serdes-serial|serdes-parallel|phy]\n");
     printf("  a222ctl pll\n");
     printf("  a222ctl pll hold\n");
     printf("  a222ctl pll install-root <path-to-a222pll.inf>\n");
@@ -1129,6 +1291,88 @@ int main(int argc, char **argv) {
 
     if (strcmp(cmd, "pll") == 0) {
         return HandlePllSubcommand(argc, argv);
+    }
+
+    if (strcmp(cmd, "led") == 0) {
+        if (argc < 3 || argc > 4) {
+            PrintUsage();
+            return 1;
+        }
+        char *endPtr = NULL;
+        long idxVal = strtol(argv[2], &endPtr, 10);
+        if (argv[2][0] == '\0' || endPtr == NULL || *endPtr != '\0' ||
+            idxVal < 0 || idxVal >= A222_DIAG_MAX_ADAPTERS) {
+            PrintUsage();
+            return 1;
+        }
+        unsigned long seconds = 5ul;
+        if (argc == 4) {
+            if (argv[3][0] < '0' || argv[3][0] > '9') {
+                PrintUsage();
+                return 1;
+            }
+            errno = 0;
+            endPtr = NULL;
+            unsigned long secVal = strtoul(argv[3], &endPtr, 10);
+            if (errno == ERANGE || endPtr == NULL || *endPtr != '\0') {
+                PrintUsage();
+                return 1;
+            }
+            seconds = secVal;
+        }
+        char paths[A222_DIAG_MAX_ADAPTERS][A222_DIAG_PATH_LEN];
+        int count = EnumerateInterfacePaths(&GUID_DEVINTERFACE_A222_DIAG, paths, A222_DIAG_MAX_ADAPTERS);
+        if (count <= 0) {
+            fprintf(stderr, "No a222 diagnostic interfaces found.\n");
+            return 1;
+        }
+        if (idxVal >= count) {
+            fprintf(stderr, "Adapter index %ld out of range (found %d)\n", idxVal, count);
+            return 1;
+        }
+        return CmdLed(paths[idxVal], (int)idxVal, seconds);
+    }
+
+    if (strcmp(cmd, "selftest") == 0) {
+        if (argc < 3 || argc > 4) {
+            PrintUsage();
+            return 1;
+        }
+        char *endPtr = NULL;
+        long idxVal = strtol(argv[2], &endPtr, 10);
+        if (argv[2][0] == '\0' || endPtr == NULL || *endPtr != '\0' ||
+            idxVal < 0 || idxVal >= A222_DIAG_MAX_ADAPTERS) {
+            PrintUsage();
+            return 1;
+        }
+        UINT32 modeMask = 0u;
+        if (argc == 4) {
+            if (strcmp(argv[3], "all") == 0) {
+                modeMask = 0u;
+            } else if (strcmp(argv[3], "app") == 0) {
+                modeMask = A222_DIAG_SELFTEST_MODE_APP;
+            } else if (strcmp(argv[3], "serdes-serial") == 0) {
+                modeMask = A222_DIAG_SELFTEST_MODE_SERDES_SERIAL;
+            } else if (strcmp(argv[3], "serdes-parallel") == 0) {
+                modeMask = A222_DIAG_SELFTEST_MODE_SERDES_PARALLEL;
+            } else if (strcmp(argv[3], "phy") == 0) {
+                modeMask = A222_DIAG_SELFTEST_MODE_PHY;
+            } else {
+                PrintUsage();
+                return 1;
+            }
+        }
+        char paths[A222_DIAG_MAX_ADAPTERS][A222_DIAG_PATH_LEN];
+        int count = EnumerateInterfacePaths(&GUID_DEVINTERFACE_A222_DIAG, paths, A222_DIAG_MAX_ADAPTERS);
+        if (count <= 0) {
+            fprintf(stderr, "No a222 diagnostic interfaces found.\n");
+            return 1;
+        }
+        if (idxVal >= count) {
+            fprintf(stderr, "Adapter index %ld out of range (found %d)\n", idxVal, count);
+            return 1;
+        }
+        return CmdSelftest(paths[idxVal], (int)idxVal, modeMask);
     }
 
     enum {

@@ -740,6 +740,9 @@ static NTSTATUS ReleaseHardware(
     adapter->HardwareInitialized = FALSE;
     adapter->InD0 = FALSE;
 
+    A222LedForceOffLocked(adapter, &adapter->LedState);
+    A222ClearLedHoldersLocked(adapter);
+
     if (adapter->ConfRegBase != NULL && adapter->CSQ.queue != NULL) {
         if (!adapter->Suspended && InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
             (VOID)A222RasDisableHwErrors(adapter, &adapter->Ras);
@@ -789,6 +792,7 @@ static NTSTATUS ReleaseHardware(
     InterlockedExchange(&adapter->PendingMiscErrBits, 0);
     InterlockedExchange(&adapter->PendingRasErrBits, 0);
     InterlockedExchange(&adapter->ResetInProgress, 0);
+    InterlockedExchange(&adapter->SelftestActive, 0);
     adapter->IsMainPf = FALSE;
     adapter->RasStickyRetryCount = 0u;
     adapter->DimEnabled = FALSE;

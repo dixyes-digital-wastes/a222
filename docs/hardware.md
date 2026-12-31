@@ -12,9 +12,10 @@ Vendor ID 是 `0x19E5`。目前只在意 PF（`vport_id = 0`），VF（`0xA22E`/
 - **BAR2（`0x100000` = 1 MB）**：Windows 里是主内存资源，覆盖 NIC 寄存器、CSQ/CRQ、MSI-X、TQP，以及 HIP08 RoCE 寄存器（HIP08 不用 BAR4）。
 - **HNS3 v2（PCI rev `0x21`）硬限制**：
   - 没有 `TQP_TXRX_INDEP`：一个 TQP 的 TX/RX 共用同一个 `RING_EN_REG (+0x90)`，不能单独开关。
-  - 没有 `TX_PUSH`、没有 `INT_QL`（别写 QL 寄存器）、没有 `HW_TX_CSUM`（TX checksum offload 必须主机预填伪首部和，`mss_hw_csum` bit 14 保持 0）。
+  - 没有 `TX_PUSH`、没有 `INT_QL`（别写 QL 寄存器，也无 CQE-mode DIM）、没有 `HW_TX_CSUM`（TX checksum offload 必须主机预填伪首部和，`mss_hw_csum` bit 14 保持 0）。
+  - 硬件不支持 TX USO、RX URO、硬件 Wake-on-LAN（WoL）和 D3 ARP/NS offload。
   - RSS indirection table 固定 `512` 项，Toeplitz key `40` 字节；最大帧长 `9728` B；GL 单位 **2 us**。
-  - TX 最小帧长 **33 B**；非 TSO 最多 **8 BD**；TSO 最多 **63 BD**，单 BD 最大 `65535` B。
+  - TX 最小帧长 **33 B**（发往 UDP `4789`/`4790`/`6081` 端口时为 **65 B**）；非 TSO 最多 **8 BD**；TSO 最多 **63 BD**，单 BD 最大 `65535` B。
 
 ---
 
@@ -65,7 +66,9 @@ typedef struct _A222CmdDesc {
 | | `0x0D01` / `0x0D02` / `0x0D07` / `0x0D08` | RSS 40B Toeplitz key、hash tuple、512 项 indirection table（32×16）、TC mode |
 | 过滤 / VLAN | `0x0E01` / `0x1000` / `0x1001` / `0x1004` | promisc、UC(1 desc)/MC(3 desc 含 256-bit vport bitmap) MAC 表、UMV 空间 |
 | | `0x0F01` / `0x0F02` / `0x1002` / `0x1003` / `0x1100`–`0x1102` | Vport TX/RX VLAN（`0x0F02` `0x02` 开外层 strip）、TPID `0x8100`、过滤开关与表 |
-| 中断 | `0x1503` / `0x1504` | 把 TQP TX/RX ring 绑到或解绑自数据向量 `V`（1-based） |
+| 中断 / RAS | `0x1503` / `0x1504` | 把 TQP TX/RX ring 绑到或解绑自数据向量 `V`（1-based） |
+| | `0x1510`–`0x1515` / `0x0B4A` / `0x1580`–`0x1581` | RAS & MSI-X 批量状态 BD 数查询与查询/W1C 清除（`0x1511`/`0x1512`/`0x1514`/`0x1515` 为 special bulk opcode，仅检查 `desc[0].ret`）、PPU `over_8bd_no_fe` DFX、RoCEE RAS |
+| 诊断 / 环回 | `0xB000` / `0x1033` | 端口定位 LED 开关（`data` byte 3：`0`=OFF，`1`=ON） / SSU switch 参数（`BIT(1) ALW_LPBK`） |
 
 ---
 
@@ -107,7 +110,7 @@ TQP（Transmit Queue Pair，每个含 1 TX + 1 RX）寄存器在 `BAR2 + 0x80000
 1. `< 33` 字节的帧硬件发不正常，必须软件 pad 到 33 字节。
 2. 非 TSO 单包 `> 8` BD 会触发 `over_8bd_no_fe` 直接干出 PF reset。
 3. **TSO 8-BD 滑动窗口 erratum**：`bd_count > 8` 时，必须同时满足 `bd_count <= 63`、`sum(bd[0..7]) >= hdr + mss`，以及所有 `i ∈ [0, bd_count - 9]` 满足 `sum(bd[i+1..i+7]) >= mss`，不满足就得 linearize；且 `l2+l3+l4 <= 480`。
-4. **UDP tunnel 端口 checksum bug**：普通非封装 UDP 发往 `4789`（VXLAN）/ `4790`（VXLAN-GPE）/ `6081`（Geneve）端口时，v2 硬件算错校验和，得软件算。
+4. **UDP tunnel 端口 checksum & 65B 最小长度 erratum**：普通非封装 UDP 发往 `4789`（VXLAN）/ `4790`（VXLAN-GPE）/ `6081`（Geneve）端口时，v2 硬件不仅会算错校验和（需软件计算），还要求线缆帧长 **>= 65 B**（短帧必须软件零填充到 65 B）。
 
 ### RX 描述符（`A222PacketDesc.rx`）
 
@@ -121,10 +124,11 @@ TQP（Transmit Queue Pair，每个含 1 TX + 1 RX）寄存器在 `BAR2 + 0x80000
 
 ## 6. 中断（MSI-X）
 
-- **Vector 0（Misc）**：使能在 `BAR2 + 0x20400`（1 开 0 关），**硬件不会 auto-mask**，ISR 里必须手动写 0，DPC 跑完再写 1。相关状态：`0x20800`（RO：bit 0 PTP，bit 5/6/7 Global/Core/IMP Reset）、`0x20700`（W1C）、`0x20600`（PF 其他中断）、`0x27100`（CMDQ RX 源，写 0 清 bit 1）。
+- **Vector 0（Misc）**：使能在 `BAR2 + 0x20400`（1 开 0 关），**硬件不会 auto-mask**，ISR 里必须手动写 0，DPC 跑完再写 1。相关状态：`0x20800`（RO：bit 0 PTP，bit 5/6/7 Global/Core/IMP Reset，bits `[16:8]` MSI-X 硬件错误）、`0x20B00`（RAS PF/MPF NFE bits `[15:8]` 与 RoCEE RAS bits `[25:24]`）、`0x20700`（W1C）、`0x20600`（PF 其他中断，bit 6 使能全部 MSI-X 错误）、`0x27100`（CMDQ RX 源，写 0 清 bit 1）。
 - **Data Vectors `V = 1..N`（v2 最多 64 个）**：
   - mask 寄存器：`base = BAR2 + 0x20000 + (V - 1) * 4`（1 开 0 关），**触发后硬件自动清 0 auto-mask**。
   - 相对 `base` 偏移：`+0x100` `GL0`（RX coalescing 间隔，2 us 单位，如 `0x0A`=20 us）、`+0x200` `GL1`（TX 间隔）、`+0x300` `GL2`、`+0x900` `RL`（Rate Limiter，禁用写 0）、`+0xE00/+0xF00` `QL`（v2 别写）。
+  - **动态 DIM（`ITR = 6 / Adaptive`）**：因 v2 无 `INT_QL` / CQE-mode，驱动在 Data DPC 中基于 EQE-mode 每队列独立调节 `GL0`（RX 档位 `0/8/64/128/256 us`）和 `GL1`（TX 档位 `8/16/32/64/128 us`），仅在档位变化时写 MMIO。
 - **绑定**：`0x1503` 用 1-based 向量号 `V`，每项 `(type & 3) | ((tqp_id & 0x7FF) << 2) | ((gl_idx & 3) << 13)`（`type`: `0=TX, 1=RX`；`gl_idx`: `0=GL0, 1=GL1`）。
 
 ---
@@ -133,4 +137,6 @@ TQP（Transmit Queue Pair，每个含 1 TX + 1 RX）寄存器在 `BAR2 + 0x80000
 
 - **光口 vs 电口**：光口轮询 `0x0307` + `0x7104`；电口走 `0x1900` 同步读 Clause-22 PHY（`BMSR` 需双读，PHY 和 MAC 同时 UP 才算 link up，协商出速率/双工/Pause 后同步写 `0x0309`/`0x0701`/`0x0810`）。
 - **Reset 状态与握手**：`0x20A00`（Global/Core/IMP Reset 进行中）、`0x20C00`（`FUN_RST_ING`）。收到 Vector 0 reset 后：关 Vector 0 & 停 CSQ -> IMP reset 等 5 ms -> 清 `0x20700`（IMP 再清 `0x20600`）-> 等 100 ms -> 置 `0x27008` bit 16 (`SW_RST_RDY`) -> 轮询 `0x20A00 == 0 && 0x20C00 == 0` -> 重配 CSQ -> 发 `0x0026` -> 清 `SW_RST_RDY`。
+- **RAS & MSI-X 硬件错误**：初始化时用 `0x1510`/`0x1513` 查 MPF/PF 状态 BD 数，并开启 COMMON/IGU_EGU/PPP/PPU/SSU/TM/MAC/NCSI/RoCEE 错误上报。中断到来后在 passive work item 中用 `0x1511`/`0x1512`/`0x1514`/`0x1515`（special bulk opcode，原始寄存器值平铺在 `desc[1..N-1]`）读出解码并原样清 `WR` 位回写 W1C；按严重级别执行非致命日志、PF function reset（`0x0020` bit 7）或 Global reset（`0x20A00` bit 0）。
+- **LED 定位与离线环回自检**：`0xB000` 控制端口定位 LED（按打开的 `\diag` 文件对象引用计数并在 `IRP_MJ_CLEANUP` / 休眠 / 卸载时自动关灯）。离线环回自检暂停生产队列并在隔离的临时 TQP0 DMA 环上收发 142B 校验帧：APP 环回用 `0x0301` `BIT(15)`；SerDes serial/parallel 用 `0x0315`（`mask=0x01`/`0x04`）并在测试期间通过 `0x1033` 临时关闭 SSU `ALW_LPBK`（测试结束强制恢复 ON）；电口 PHY 环回通过 Clause-22 MDIO `BMCR` `0x4140`（1000M Full + Loopback）实现。
 - **HIP08 RoCEv2（如 `A222`）**：RoCE CMQ（`0x07000`，初始化先写 `HEAD=0` 再写 `TAIL=0`）、Doorbell（`0x230`/`0x238`）、IRQ（`0x13000`）都在 BAR2；MSI-X 向量紧排在 `NICMSICount` 后面（`+0` 异常、`+1` AEQ、`+2..` CEQ，以后接 RoCE 中断时要放宽 `a222.inx` 里的 `MessageNumberLimit = 16`）。核心命令：`0x8000`/`0x8407`/`0x8001`/`0x8408`（HIP08 是 5 个 chained 描述符）/`0x8400`/`0x8406`/`0x8401`/`0x8506`，再配 Mailbox（`0x8504`/`0x8505`）、ExtDB（`0x850D`）、HEM、`EXT_LLM`（`0x8403`）、SMAC（`0x8501`）和 SGID（`0x8500`）。

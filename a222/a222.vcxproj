@@ -34,6 +34,7 @@
     <ClCompile Include="queue.c" />
     <ClCompile Include="ras.c" />
     <ClCompile Include="ring.c" />
+    <ClCompile Include="selftest.c" />
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="..\include\a222_ioctl.h" />
@@ -57,6 +58,8 @@
     <ClInclude Include="ras.h" />
     <ClInclude Include="ras_decode.h" />
     <ClInclude Include="ring.h" />
+    <ClInclude Include="selftest.h" />
+    <ClInclude Include="selftest_logic.h" />
     <ClInclude Include="trace.h" />
   </ItemGroup>
   <ItemGroup>

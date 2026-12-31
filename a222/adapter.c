@@ -40,6 +40,8 @@ InitializeAdapterContext(
     KeInitializeSpinLock(&adapter->RingStateLock);
     KeInitializeMutex(&adapter->MacStateLock, 0u);
     A222RasInitState(&adapter->Ras);
+    A222LedStateInitKernel(&adapter->LedState);
+    A222ClearLedHoldersLocked(adapter);
     adapter->DimEnabled = FALSE;
     for (ULONG q = 0u; q < A222_MAX_QUEUES; q++) {
         A222DimInit(&adapter->RxDim[q], 0u);

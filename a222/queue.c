@@ -823,14 +823,20 @@ static VOID EvtTxQueueAdvance(
 ) {
     A222_TX_QUEUE *tx = A222GetTxQueueContext(queue);
     A222_ADAPTER *adapter = tx->Adapter;
+    if (adapter->ConfRegBase == NULL || adapter->TQPs == NULL) {
+        return;
+    }
+
     A222TQP *tqp = &adapter->TQPs[tx->TqpId];
+    InterlockedIncrement(&tqp->PollInFlight);
+    if (InterlockedCompareExchange(&adapter->SelftestActive, 0, 0) != 0) {
+        InterlockedDecrement(&tqp->PollInFlight);
+        return;
+    }
+
     ULONG tqpOffset = A222TqpRegOffset(tx->TqpId);
     NET_RING *pr = NetRingCollectionGetPacketRing(tx->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(tx->Rings);
-
-    if (adapter->ConfRegBase == NULL) {
-        return;
-    }
 
     // Step A: Reclaim completed packets by polling VLD (bit 8) == 0 on all BDs of each packet.
     if (pr->BeginIndex != pr->NextIndex) {
@@ -1575,6 +1581,8 @@ static VOID EvtTxQueueAdvance(
         }
         KeReleaseSpinLock(&tqp->Lock, oldIrql);
     }
+
+    InterlockedDecrement(&tqp->PollInFlight);
 }
 
 _Use_decl_annotations_
@@ -1587,6 +1595,9 @@ static VOID EvtTxQueueSetNotificationEnabled(
     InterlockedExchange(&tx->NotificationArmed, notificationEnabled ? 1 : 0);
     if (notificationEnabled) {
         A222_ADAPTER *adapter = tx->Adapter;
+        if (InterlockedCompareExchange(&adapter->SelftestActive, 0, 0) != 0) {
+            return;
+        }
         A222SetDataVectorMask(adapter, A222TqpVectorId(tx->TqpId), TRUE);
         KeMemoryBarrier();
 
@@ -2517,15 +2528,21 @@ static VOID EvtRxQueueAdvance(
 ) {
     A222_RX_QUEUE *rx = A222GetRxQueueContext(queue);
     A222_ADAPTER *adapter = rx->Adapter;
+    A222_RX_BUFFER_POOL *pool = rx->BufferPool;
+    if (adapter->ConfRegBase == NULL || adapter->TQPs == NULL || pool == NULL || rx->PostedBufs == NULL) {
+        return;
+    }
+
     A222TQP *tqp = &adapter->TQPs[rx->TqpId];
+    InterlockedIncrement(&tqp->PollInFlight);
+    if (InterlockedCompareExchange(&adapter->SelftestActive, 0, 0) != 0) {
+        InterlockedDecrement(&tqp->PollInFlight);
+        return;
+    }
+
     ULONG tqpOffset = A222TqpRegOffset(rx->TqpId);
     NET_RING *pr = NetRingCollectionGetPacketRing(rx->Rings);
     NET_RING *fr = NetRingCollectionGetFragmentRing(rx->Rings);
-
-    A222_RX_BUFFER_POOL *pool = rx->BufferPool;
-    if (adapter->ConfRegBase == NULL || pool == NULL || rx->PostedBufs == NULL) {
-        return;
-    }
 
     // Case 1: Initial prime — populate all rx->DescCount BDs from driver RX buffer pool
     // before enabling shared RING_EN_REG = 1.
@@ -2562,7 +2579,7 @@ static VOID EvtRxQueueAdvance(
             InterlockedExchange(&pool->RefillNeeded, 1);
             KeMemoryBarrier();
             if (QueryDepthSList(&pool->FreeList) < rx->DescCount) {
-                return;
+                goto out;
             }
         }
 
@@ -2595,7 +2612,7 @@ static VOID EvtRxQueueAdvance(
             rx->DescCount,
             deferredTx
         );
-        return;
+        goto out;
     }
 
     // Case 2: Steady-state drain — zero-copy Multi-BD RX Scatter-Gather (1..A222_MAX_RX_BD_PER_PKT).
@@ -2906,6 +2923,9 @@ static VOID EvtRxQueueAdvance(
             break;
         }
     }
+
+out:
+    InterlockedDecrement(&tqp->PollInFlight);
 }
 
 _Use_decl_annotations_
@@ -2918,6 +2938,9 @@ static VOID EvtRxQueueSetNotificationEnabled(
     InterlockedExchange(&rx->NotificationArmed, notificationEnabled ? 1 : 0);
     if (notificationEnabled) {
         A222_ADAPTER *adapter = rx->Adapter;
+        if (InterlockedCompareExchange(&adapter->SelftestActive, 0, 0) != 0) {
+            return;
+        }
         A222SetDataVectorMask(adapter, A222TqpVectorId(rx->TqpId), TRUE);
         KeMemoryBarrier();
 

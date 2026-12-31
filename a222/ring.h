@@ -83,6 +83,7 @@ typedef struct _A222TQP {
     BOOLEAN RingEnabled;
     BOOLEAN VectorBound;
     ULONG DeferredTxDoorbell;
+    volatile LONG PollInFlight;
 } A222TQP;
 
 typedef struct _A222_ADAPTER A222_ADAPTER;

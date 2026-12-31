@@ -38,7 +38,7 @@ drvload a222\a222.inf
 msbuild a222.sln /p:Configuration=Release /p:Platform=ARM64
 ```
 
-纯 C 协议与 PLL 逻辑单测（`test_proto` + `test_pll`）：
+纯 C 协议与驱动逻辑单测（`test_proto` + `test_pll` + `test_dim` + `test_ras` + `test_selftest`）：
 
 ```cmd
 :: Windows (Developer Command Prompt, nmake + cl)
@@ -50,15 +50,15 @@ cd tests && nmake /nologo /f Makefile.nmake test
 make -C tests test test-arm64
 ```
 
-Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p、静态 `VlanID`、Flow Control、Interrupt Moderation / `ITR`、Speed & Duplex（含 25G）、`FecMode`（25G 默认自动 RS-FEC）、`NetworkAddress` 和 `Allow25GWithoutPllHelper` 都可以在设备管理器的「高级」页里改。
+Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1Q / 802.1p、静态 `VlanID`、Flow Control、Interrupt Moderation / `ITR`（默认 `Adaptive` 动态 DIM）、Speed & Duplex（含 25G）、`FecMode`（25G 默认自动 RS-FEC）、`NetworkAddress` 和 `Allow25GWithoutPllHelper` 都可以在设备管理器的「高级」页里改。
 
 ## 仓库目录与模块
 
 - `a222/` — HNS3 v2 NIC 主驱动（KMDF 1.33 + NetAdapterCx 2.3，`AGPL-3.0-or-later`）
 - `a222pll/` — Hi1620 `NIC_PLL1` 1G/2G 辅助驱动（KMDF 1.33，绑定 `ACPI\DIXY9201` 与强制回退 `ROOT\A222PLL`，`AGPL-3.0-or-later`）
-- `a222ctl/` — 管理员诊断与控制工具（`info` / `stats` / `sfp` / `pll` / `pll hold` / `pll install-root` / `pll uninstall-root`，`MIT`）
+- `a222ctl/` — 管理员诊断与控制工具（`info` / `stats` / `sfp` / `ras` / `led` / `selftest` / `pll` / `pll hold` / `pll install-root` / `pll uninstall-root`，`MIT`）
 - `include/` — 共享 IOCTL 与 SFP 解析头文件 `a222_ioctl.h` / `a222pll_ioctl.h` / `a222_sfp.h`（`MIT`）
-- `tests/` — 纯 C 离线单元测试（`test_proto` + `test_pll`）
+- `tests/` — 纯 C 离线单元测试（`test_proto` + `test_pll` + `test_dim` + `test_ras` + `test_selftest`）
 
 ### 25GbE 严格策略（`a222pll`）
 
@@ -71,15 +71,16 @@ Jumbo 帧（1514 / 4088 / 9014）、RSS、checksum offload、LSOv2、RSC、802.1
 
 ### 已完成
 
-- **基础与多队列**：PF 初始化（CSQ / Packet Buffer / TC0 TM）、多向量 MSI-X + GL interrupt coalescing、最多 8 队列 RSS + multi-queue TX、shared TQP 启停与 RX parking 加固
-- **数据面与 offload**：driver-managed cached DMA zero-copy RX pool、IPv4/TCP/UDP TX/RX checksum offload（含 v2 UDP tunnel 端口 erratum 软件 fallback）、TCPv4/v6 LSOv2（含 8-BD 窗口 erratum bounce linearize）、HW GRO/RSC（`0x0C10`）、9K Jumbo 与 multi-BD RX
+- **基础与多队列**：PF 初始化（CSQ / Packet Buffer / TC0 TM）、多向量 MSI-X + 动态中断聚合 DIM（默认 `ITR = Adaptive`，按队列自动调优 `GL0`/`GL1`）、最多 8 队列 RSS + multi-queue TX、shared TQP 启停与 RX parking 加固
+- **数据面与 offload**：driver-managed cached DMA zero-copy RX pool、IPv4/TCP/UDP TX/RX checksum offload（含 v2 UDP tunnel 端口 `4789`/`4790`/`6081` 软件校验和 fallback + 65B 最小帧长 padding erratum）、TCPv4/v6 LSOv2（含 8-BD 窗口 erratum bounce linearize）、HW GRO/RSC（`0x0C10`）、9K Jumbo 与 multi-BD RX
 - **过滤与 VLAN**：32 项 PF 硬件 multicast MAC 表（溢出自动 fallback 到 MC promisc）、IEEE 802.1Q VLAN / 802.1p tagging 与静态 `VlanID`
-- **介质、电源与诊断**：光口 SFP 速率/EEPROM/SFF-8472 DDM、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复、`a222pll` Hi1620 `NIC_PLL1` 1G/2G 投票切换、硬件 MAC/TQP stats 与管理员命令行工具 `a222ctl.exe`
+- **介质、电源、可靠性与诊断**：光口 SFP 速率/EEPROM/SFF-8472 DDM、电口 Clause-22 MDIO PHY 协商、D3/D0 suspend-resume、Misc vector 异步 reset 恢复、RAS & MSI-X 硬件错误上报/解码与分级恢复（`a222ctl ras`）、端口定位 LED 闪烁与句柄自动释放（`a222ctl led`）、离线环回自检（APP / SerDes / Copper PHY，`a222ctl selftest`）、`a222pll` Hi1620 `NIC_PLL1` 1G/2G 投票切换、硬件 MAC/TQP stats 与管理员命令行工具 `a222ctl.exe`
 
 ### 还没做 / 后续计划
 
 - **RoCEv2（HIP08）**：Windows 11 24H2 的 NetAdapterCx 2.5 没开放内核 NDKPI，原路做不了原生 SMB Direct。打算先写一套框架无关的 HIP08 RoCEv2 核心，走 WDF IOCTL / 用户态 NDv2；后面真需要 SMB Direct 再套 NDIS 6.8x Miniport
-- **其他缺失特性**：SR-IOV VF 与 CRQ、多 TC / DCB / PFC、RAS 硬件错误解码、PTP 时间戳、MACSec、Wake-on-LAN、HNS3 v3（rev `0x30`）适配、Driver Verifier 长期压测
+- **其他缺失特性**：SR-IOV VF 与 CRQ、多 TC / DCB / PFC、PTP 时间戳、MACSec、HNS3 v3（rev `0x30`）适配、Driver Verifier 长期压测
+- **已验证硬件/框架边界（HNS3 v2 & NetAdapterCx 2.3/2.5 不支持）**：HNS3 v2（rev `0x21`）硬件不具备 TX USO、RX URO、硬件 Wake-on-LAN（WoL）及 D3 ARP/NS offload；NetAdapterCx 2.3/2.5 未公开 `OID_QOS_*` 与封装隧道（VXLAN/NVGRE）offload 接口
 
 ## 文档
 

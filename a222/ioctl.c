@@ -13,16 +13,26 @@ C_ASSERT(A222_DIAG_MAX_MAC_STATS == A222_MAC_STATS_MAX_NUM_V2);
 C_ASSERT(A222_DIAG_MAX_QUEUES == A222_MAX_QUEUES);
 C_ASSERT(A222_DIAG_RAS_LOG_CAPACITY == A222_RAS_LOG_CAPACITY);
 C_ASSERT(A222_DIAG_RAS_MODULE_SLOTS == A222_RAS_MODULE_SLOTS);
+C_ASSERT(A222_DIAG_SELFTEST_MODE_COUNT == A222_SELFTEST_MODE_COUNT);
+C_ASSERT(A222_DIAG_SELFTEST_MODE_APP == A222_SELFTEST_MODE_APP);
+C_ASSERT(A222_DIAG_SELFTEST_MODE_SERDES_SERIAL == A222_SELFTEST_MODE_SERDES_SERIAL);
+C_ASSERT(A222_DIAG_SELFTEST_MODE_SERDES_PARALLEL == A222_SELFTEST_MODE_SERDES_PARALLEL);
+C_ASSERT(A222_DIAG_SELFTEST_MODE_PHY == A222_SELFTEST_MODE_PHY);
+C_ASSERT(sizeof(INT32) == sizeof(NTSTATUS));
 C_ASSERT(sizeof(A222_DIAG_INFO) == 92);
 C_ASSERT(sizeof(A222_DIAG_HW_STATS) == 984);
 C_ASSERT(sizeof(A222_DIAG_SFP_EEPROM) == 672);
 C_ASSERT(sizeof(A222_DIAG_RAS_EVENT) == 32);
 C_ASSERT(sizeof(A222_DIAG_RAS_LOG) == 1232);
+C_ASSERT(sizeof(A222_DIAG_LED_REQ) == 12);
+C_ASSERT(sizeof(A222_DIAG_SELFTEST_REQ) == 16);
+C_ASSERT(sizeof(A222_DIAG_SELFTEST_RESP) == 56);
 
 #define A222_DIAG_STATS_MIN_REFRESH_100NS  2500000ULL  // 250 ms
 #define A222_DIAG_SFP_CACHE_TTL_100NS     10000000ULL  // 1000 ms
 
 static EVT_WDFDEVICE_WDM_IRP_PREPROCESS EvtDiagPreprocessCreate;
+static EVT_WDFDEVICE_WDM_IRP_PREPROCESS EvtDiagPreprocessCleanup;
 static EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL EvtDiagIoDeviceControl;
 
 static BOOLEAN A222IsDiagFileName(
@@ -91,17 +101,65 @@ static NTSTATUS EvtDiagPreprocessCreate(
 }
 
 _Use_decl_annotations_
+static NTSTATUS EvtDiagPreprocessCleanup(
+    WDFDEVICE device,
+    PIRP irp
+) {
+    A222_DEVICE *devCtx = A222GetDeviceContext(device);
+    A222_ADAPTER *adapter = (devCtx != NULL) ? devCtx->Adapter : NULL;
+
+    // Fast-path: never acquire MacStateLock for non-LED file cleanups.
+    if (adapter != NULL &&
+        InterlockedCompareExchange(&adapter->LedHolderCount, 0, 0) > 0 &&
+        KeGetCurrentIrql() == PASSIVE_LEVEL) {
+        PIO_STACK_LOCATION irpSp = IoGetCurrentIrpStackLocation(irp);
+        PFILE_OBJECT fileObj = (irpSp != NULL) ? irpSp->FileObject : NULL;
+        if (fileObj != NULL) {
+            KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+            for (ULONG i = 0u; i < A222_LED_MAX_HOLDERS; i++) {
+                if (adapter->LedHolders[i] == fileObj) {
+                    (VOID)A222LedReleaseLocked(
+                        adapter,
+                        &adapter->LedState,
+                        &adapter->LedHandleStates[i]
+                    );
+                    adapter->LedHolders[i] = NULL;
+                    A222LedHandleInit(&adapter->LedHandleStates[i]);
+                    InterlockedDecrement(&adapter->LedHolderCount);
+                    break;
+                }
+            }
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+        }
+    }
+
+    IoSkipCurrentIrpStackLocation(irp);
+    return WdfDeviceWdmDispatchPreprocessedIrp(device, irp);
+}
+
+_Use_decl_annotations_
 NTSTATUS A222InitDiagSecurity(
     PWDFDEVICE_INIT deviceInit
 ) {
     // Enforce device-level SDDL (a222.inx [HNS3.HW.AddReg]) on all relative/
-    // reference-string opens (such as \diag), and verify admin credentials at
-    // IRP_MJ_CREATE time before any handle is issued.
+    // reference-string opens (such as \diag), verify admin credentials at
+    // IRP_MJ_CREATE time, and release active LED holds on IRP_MJ_CLEANUP
+    // without calling WdfDeviceInitSetFileObjectConfig on the NetAdapterCx FDO.
     WdfDeviceInitSetCharacteristics(deviceInit, FILE_DEVICE_SECURE_OPEN, TRUE);
-    return WdfDeviceInitAssignWdmIrpPreprocessCallback(
+    NTSTATUS status = WdfDeviceInitAssignWdmIrpPreprocessCallback(
         deviceInit,
         EvtDiagPreprocessCreate,
         IRP_MJ_CREATE,
+        NULL,
+        0u
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    return WdfDeviceInitAssignWdmIrpPreprocessCallback(
+        deviceInit,
+        EvtDiagPreprocessCleanup,
+        IRP_MJ_CLEANUP,
         NULL,
         0u
     );
@@ -436,6 +494,171 @@ static NTSTATUS HandleGetRasLog(
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS HandleSetLed(
+    _In_ A222_ADAPTER *adapter,
+    _In_ WDFREQUEST request,
+    _In_ size_t inputBufferLength
+) {
+    if (inputBufferLength < sizeof(A222_DIAG_LED_REQ)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    A222_DIAG_LED_REQ *req = NULL;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(
+        request,
+        sizeof(A222_DIAG_LED_REQ),
+        (PVOID *)&req,
+        NULL
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (req->Version != A222_DIAG_VERSION || req->Size != sizeof(A222_DIAG_LED_REQ)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    PFILE_OBJECT fileObj = NULL;
+    WDFFILEOBJECT wdfFileObj = WdfRequestGetFileObject(request);
+    if (wdfFileObj != NULL) {
+        fileObj = WdfFileObjectWdmGetFileObject(wdfFileObj);
+    }
+    if (fileObj == NULL) {
+        PIRP irp = WdfRequestWdmGetIrp(request);
+        PIO_STACK_LOCATION irpSp = (irp != NULL) ? IoGetCurrentIrpStackLocation(irp) : NULL;
+        if (irpSp != NULL) {
+            fileObj = irpSp->FileObject;
+        }
+    }
+    if (fileObj == NULL) {
+        return STATUS_INVALID_HANDLE;
+    }
+
+    BOOLEAN enable = (req->Enable != 0u) ? TRUE : FALSE;
+    KeWaitForSingleObject(&adapter->MacStateLock, Executive, KernelMode, FALSE, NULL);
+
+    if (enable) {
+        if ((fileObj->Flags & FO_CLEANUP_COMPLETE) != 0u) {
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+            return STATUS_FILE_CLOSED;
+        }
+
+        LONG existingSlot = -1;
+        LONG freeSlot = -1;
+        for (ULONG i = 0u; i < A222_LED_MAX_HOLDERS; i++) {
+            if (adapter->LedHolders[i] == fileObj) {
+                existingSlot = (LONG)i;
+                break;
+            }
+            if (freeSlot < 0 && adapter->LedHolders[i] == NULL) {
+                freeSlot = (LONG)i;
+            }
+        }
+
+        if (existingSlot < 0 && freeSlot < 0) {
+            KeReleaseMutex(&adapter->MacStateLock, FALSE);
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        BOOLEAN isNewSlot = (existingSlot < 0) ? TRUE : FALSE;
+        ULONG slot = isNewSlot ? (ULONG)freeSlot : (ULONG)existingSlot;
+        if (isNewSlot) {
+            A222LedHandleInit(&adapter->LedHandleStates[slot]);
+        }
+
+        status = A222LedAcquireLocked(adapter, &adapter->LedState, &adapter->LedHandleStates[slot]);
+        if (NT_SUCCESS(status)) {
+            if (isNewSlot) {
+                adapter->LedHolders[slot] = fileObj;
+                InterlockedIncrement(&adapter->LedHolderCount);
+            }
+        } else if (isNewSlot) {
+            A222LedHandleInit(&adapter->LedHandleStates[slot]);
+        }
+    } else {
+        status = STATUS_SUCCESS;
+        for (ULONG i = 0u; i < A222_LED_MAX_HOLDERS; i++) {
+            if (adapter->LedHolders[i] == fileObj) {
+                status = A222LedReleaseLocked(
+                    adapter,
+                    &adapter->LedState,
+                    &adapter->LedHandleStates[i]
+                );
+                adapter->LedHolders[i] = NULL;
+                A222LedHandleInit(&adapter->LedHandleStates[i]);
+                InterlockedDecrement(&adapter->LedHolderCount);
+                break;
+            }
+        }
+    }
+
+    KeReleaseMutex(&adapter->MacStateLock, FALSE);
+    return status;
+}
+
+static NTSTATUS HandleRunSelftest(
+    _In_ A222_ADAPTER *adapter,
+    _In_ WDFREQUEST request,
+    _In_ size_t inputBufferLength,
+    _In_ size_t outputBufferLength,
+    _Out_ size_t *bytesReturned
+) {
+    *bytesReturned = 0u;
+    if (inputBufferLength < sizeof(A222_DIAG_SELFTEST_REQ) ||
+        outputBufferLength < sizeof(A222_DIAG_SELFTEST_RESP)) {
+        return STATUS_BUFFER_TOO_SMALL;
+    }
+
+    A222_DIAG_SELFTEST_REQ *req = NULL;
+    NTSTATUS status = WdfRequestRetrieveInputBuffer(
+        request,
+        sizeof(A222_DIAG_SELFTEST_REQ),
+        (PVOID *)&req,
+        NULL
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+    if (req->Version != A222_DIAG_VERSION || req->Size != sizeof(A222_DIAG_SELFTEST_REQ)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    // Snapshot input before retrieving/writing shared METHOD_BUFFERED output buffer.
+    ULONG modeMask = req->ModeMask;
+
+    A222_DIAG_SELFTEST_RESP *resp = NULL;
+    status = WdfRequestRetrieveOutputBuffer(
+        request,
+        sizeof(A222_DIAG_SELFTEST_RESP),
+        (PVOID *)&resp,
+        NULL
+    );
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    A222_SELFTEST_RESULT result;
+    RtlZeroMemory(&result, sizeof(result));
+    status = A222RunLoopbackSelftest(adapter, modeMask, &result);
+    if (!NT_SUCCESS(status)) {
+        return status;
+    }
+
+    RtlZeroMemory(resp, sizeof(*resp));
+    resp->Version = A222_DIAG_VERSION;
+    resp->Size = sizeof(A222_DIAG_SELFTEST_RESP);
+    resp->TestedMask = result.TestedMask;
+    resp->PassedMask = result.PassedMask;
+    resp->FailedMask = result.FailedMask;
+    resp->SkippedMask = result.SkippedMask;
+    for (ULONG i = 0u; i < A222_DIAG_SELFTEST_MODE_COUNT; i++) {
+        resp->Status[i] = (INT32)result.Status[i];
+        resp->LatencyUs[i] = result.LatencyUs[i];
+    }
+
+    *bytesReturned = sizeof(A222_DIAG_SELFTEST_RESP);
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 static VOID EvtDiagIoDeviceControl(
     WDFQUEUE queue,
@@ -444,8 +667,6 @@ static VOID EvtDiagIoDeviceControl(
     size_t inputBufferLength,
     ULONG ioControlCode
 ) {
-    UNREFERENCED_PARAMETER(inputBufferLength);
-
     WDFDEVICE device = WdfIoQueueGetDevice(queue);
     A222_DEVICE *devCtx = A222GetDeviceContext(device);
     A222_ADAPTER *adapter = (devCtx != NULL) ? devCtx->Adapter : NULL;
@@ -475,6 +696,18 @@ static VOID EvtDiagIoDeviceControl(
         break;
     case IOCTL_A222_GET_RAS_LOG:
         status = HandleGetRasLog(adapter, request, outputBufferLength, &bytesReturned);
+        break;
+    case IOCTL_A222_SET_LED:
+        status = HandleSetLed(adapter, request, inputBufferLength);
+        break;
+    case IOCTL_A222_RUN_SELFTEST:
+        status = HandleRunSelftest(
+            adapter,
+            request,
+            inputBufferLength,
+            outputBufferLength,
+            &bytesReturned
+        );
         break;
     default:
         status = STATUS_INVALID_DEVICE_REQUEST;

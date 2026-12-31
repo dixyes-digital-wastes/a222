@@ -384,6 +384,10 @@ VOID A222SetDataVectorMask(
         return;
     }
 
+    if (enable && InterlockedCompareExchange(&adapter->SelftestActive, 0, 0) != 0) {
+        return;
+    }
+
     ULONG reg = A222DataVectorRegBase(vectorId);
     A222WriteReg(adapter, reg, enable ? 1u : 0u);
     if (!enable) {

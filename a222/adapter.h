@@ -6,6 +6,9 @@
 #include "pll_client.h"
 #include "ras.h"
 #include "ring.h"
+#include "selftest.h"
+
+#define A222_LED_MAX_HOLDERS 16u
 
 typedef struct _A222Capability
 {
@@ -130,6 +133,7 @@ typedef struct _A222_ADAPTER
     volatile LONG PendingMiscErrBits;
     volatile LONG PendingRasErrBits;
     volatile LONG ResetInProgress;
+    volatile LONG SelftestActive;
     BOOLEAN HardwareInitialized;
     BOOLEAN InD0;
     BOOLEAN Suspended;
@@ -143,6 +147,12 @@ typedef struct _A222_ADAPTER
     // RAS & MSI-X hardware error state
     A222_RAS_STATE Ras;
     ULONG RasStickyRetryCount;
+
+    // Port LED identify state & active file-object holder table (protected by MacStateLock)
+    A222_LED_STATE LedState;
+    PFILE_OBJECT LedHolders[A222_LED_MAX_HOLDERS];
+    A222LedHandleState LedHandleStates[A222_LED_MAX_HOLDERS];
+    volatile LONG LedHolderCount;
 
     // INF tuning parameters (read before PF init, preserved across D3->D0 resume)
     BOOLEAN RegistryConfigRead;
@@ -203,6 +213,14 @@ typedef struct _A222_ADAPTER
 
 #define A222ReadReg(adapter, offset) \
     READ_REGISTER_ULONG((PULONG)((uintptr_t)(adapter)->ConfRegBase + (offset)))
+
+static inline VOID A222ClearLedHoldersLocked(
+    _Inout_ A222_ADAPTER *adapter
+) {
+    RtlZeroMemory(adapter->LedHolders, sizeof(adapter->LedHolders));
+    RtlZeroMemory(adapter->LedHandleStates, sizeof(adapter->LedHandleStates));
+    InterlockedExchange(&adapter->LedHolderCount, 0);
+}
 
 NTSTATUS 
 InitializeAdapterContext(

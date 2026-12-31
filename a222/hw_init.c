@@ -4085,6 +4085,9 @@ NTSTATUS A222SuspendHardware(
         adapter->Suspended = TRUE;
     }
 
+    A222LedForceOffLocked(adapter, &adapter->LedState);
+    A222ClearLedHoldersLocked(adapter);
+
     if (adapter->CSQ.queue != NULL &&
         InterlockedCompareExchange(&adapter->CSQ.disabled, 0, 0) == 0) {
         (VOID)A222RasDisableHwErrors(adapter, &adapter->Ras);
